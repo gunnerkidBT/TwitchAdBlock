@@ -259,4 +259,12 @@ Join the Telegram group for updates, help, and discussion:
 
 - Original project by [level3tjg](https://github.com/level3tjg) —
   <https://github.com/level3tjg/TwitchAdBlock>
+- The past-broadcast features build on ideas from two other open-source
+  projects. Thanks to both:
+  - [TwitchNoSub](https://github.com/besuper/TwitchNoSub) by besuper
+    (Apache-2.0) — the approach behind Watch Sub-Only VODs.
+  - [TwitchUnblock](https://github.com/MXFia19/TwitchUnblock) by MXFia19
+    (MIT) — the approach behind Recover VODs, including its list of video
+    servers, and part of how muted sections are handled.
 - Released under the MIT license, same as the original. See [LICENSE](LICENSE).
+  Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

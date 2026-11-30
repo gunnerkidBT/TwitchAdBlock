@@ -9,7 +9,7 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 **7TV, BTTV and FFZ emotes in VOD chat replay.** The chat that plays alongside
 a past broadcast now shows the channel's 7TV, BTTV and FFZ emotes, just like
-live chat. Wide emotes show at their full width. Uses your existing Third-Party
+live chat. Wide emotes show at their full width. Uses your existing 3rd-Party
 Emotes setting.
 
 **Recover VODs.** A channel's unlisted and deleted past broadcasts now show up in
@@ -46,7 +46,7 @@ for 7TV and FFZ, who made it.
 **Past Broadcasts settings screen.** The VOD options (Unmute VODs, Watch
 Sub-Only VODs, Recover VODs) now live on their own screen under Settings → Home
 & Playback → Past Broadcasts (VODs), so the main settings list stays short. The
-first time you turn on Watch Sub-Only VODs you'll get a quick reminder to
+first time you turn on Watch Sub-Only VODs or Recover VODs you'll get a quick reminder to
 support the streamer.
 
 **Default Quality.** Pick the quality streams open in, so you don't have to set
