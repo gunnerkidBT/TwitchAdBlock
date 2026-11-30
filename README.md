@@ -50,6 +50,7 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
   bar above the keyboard (or press and hold Twitch's emote button) for a
   searchable list. Your own messages show the emotes right away, and the chat
   box previews them while you type.
+- They show in **VOD chat replay** too, wide ones included.
 - A **Reload Emotes** button to refresh them if a streamer adds new ones while
   you're watching.
 
@@ -65,6 +66,15 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
   double-tap to skip, and jump back to live, without leaving for the Videos tab.
   Works on channels that save past broadcasts. An unreleased Twitch feature, so it's
   experimental and off by default.
+- **Default Quality** — streams open in the quality you pick (with a separate
+  one for cellular), dropping to the next one down if a stream doesn't have it.
+- **Past broadcasts (experimental, off by default)** — **Unmute VODs** brings
+  back sound Twitch muted for music while the original audio still exists;
+  **Watch Sub-Only VODs** plays subscriber-only past broadcasts; **Recover
+  VODs** lists and plays a channel's unlisted and deleted broadcasts while
+  they're still on Twitch's servers.
+- **Emote info cards** for 7TV, BTTV and FFZ emotes — tap one to see its name,
+  where it's from and who made it.
 - **Keep Live Feed Playing** — stops the Live feed cutting a stream off and
   forcing you to tap Watch or Follow.
 - **Pick your launch screen** — open straight to Following, Live, Clips, Browse,

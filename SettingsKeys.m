@@ -38,6 +38,11 @@ NSString *const TWABKeyChatTextScale             = @"TWChatTextScale";
 NSString *const TWABKeyPreferredProxy            = @"TWPreferredProxy";
 NSString *const TWABKeyBlockTracking             = @"TWBlockTracking";
 NSString *const TWABKeyStreamRewind              = @"TWStreamRewind";
+NSString *const TWABKeyDefaultQuality            = @"TWDefaultQuality";
+NSString *const TWABKeyDefaultQualityCellular    = @"TWDefaultQualityCellular";
+NSString *const TWABKeySubOnlyVODs               = @"TWSubOnlyVODs";
+NSString *const TWABKeyUnmuteVODs                = @"TWUnmuteVODs";
+NSString *const TWABKeyRecoverVODs               = @"TWRecoverVODs";
 
 // The default servers: the list from the repo when there is a valid one,
 // otherwise the one built into the app (Secrets.h). Each @{ name, addr, backup }.

@@ -38,6 +38,7 @@
 #import <ImageIO/ImageIO.h>
 #import <os/log.h>
 #import <objc/runtime.h>
+#import <unistd.h>
 #import <stdatomic.h>
 #import "SettingsKeys.h"
 #import "NSURL+TwitchAdBlock.h"
@@ -51,6 +52,10 @@
 extern BOOL twab_isAdHost(NSString *host);
 extern NSURLRequest *twab_trackingBlockedRequest(NSURLRequest *request);
 extern void twab_streamRewindPrefetch(NSURLRequest *request);
+extern void twab_recoveryObserveRequest(NSURLRequest *request);
+extern void twab_emoteCardOpening(NSURLRequest *request);
+extern void twab_subVodPrefetch(NSURLRequest *request);
+extern NSURLRequest *twab_subVodRewriteRequest(NSURLRequest *request);
 extern BOOL twab_isPlaylistHost(NSString *host);
 extern BOOL twab_isMasterPlaylistHost(NSString *host);
 extern BOOL twab_isExternalPlayback(void);
@@ -437,6 +442,11 @@ static NSDictionary *twab_entryForFakeId(NSString *fakeId) {
         result = twab_byFakeId()[fakeId];
     });
     return result;
+}
+
+// For EmoteCard.m.
+NSDictionary *twab_emoteEntry(NSString *fakeId) {
+    return twab_entryForFakeId(fakeId);
 }
 
 // ─── Picker support ─────────────────────────────────────────────────────────
@@ -994,6 +1004,12 @@ NSURL *twab_realEmoteURL(NSURL *url) {
     NSURLRequest *untracked = twab_trackingBlockedRequest(request);
     if (untracked) return %orig(untracked);
     twab_streamRewindPrefetch(request);
+    twab_emoteCardOpening(request);
+    twab_recoveryObserveRequest(request);  // warm VOD-recovery discovery on channel open
+    twab_subVodPrefetch(request);  // kick off reconstruction early; the master
+    // swap happens in Unmute.x's NSURLProtocol, which sees the engine's usher
+    // fetch. Redirecting the request here instead handed the engine a media
+    // playlist where it wanted a master (crash), so it was removed.
 
     // Targeted diagnostic only. Logging every URL through this hook
     // floods the system log past what Console.app / idevicesyslog can
@@ -1989,6 +2005,246 @@ static BOOL twab_classImplements(Class cls, SEL sel) {
     for (unsigned int i = 0; i < n && !found; i++) found = method_getName(methods[i]) == sel;
     free(methods);
     return found;
+}
+
+// ─── VOD chat replay ─────────────────────────────────────────────────────────
+// Replay comments come from the SkylineVodChatReplayComments GQL query, not IRC:
+// video.comments.edges[].node.message.fragments[{text, emote{id, emoteID}}].
+// Split plain-text fragments at 7TV/BTTV/FFZ words into emote fragments carrying
+// the same fake ids live chat uses (their images are already rewritten). A VOD
+// has no IRC room, so the owner's channel id is looked up once per video and its
+// emote set loaded.
+
+static NSMutableDictionary<NSString *, NSString *> *twab_replayOwners(void) {  // video id -> owner id
+    static NSMutableDictionary *d; static dispatch_once_t o; dispatch_once(&o, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+
+// The video id from the request (RN: "id"; native: "videoID"/"videoId"). Later
+// cursor pages may omit it, so the last one seen is kept as a fallback.
+static NSString *twab_replayLastVideoId;
+static NSString *twab_replayVideoId(NSURLRequest *request) {
+    id body = request.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
+    for (id op in ([body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[]))) {
+        NSDictionary *vars = [op isKindOfClass:NSDictionary.class] && [op[@"variables"] isKindOfClass:NSDictionary.class] ? op[@"variables"] : nil;
+        for (NSString *k in @[@"videoID", @"videoId", @"id"]) {
+            id v = vars[k];
+            if ([v isKindOfClass:NSNumber.class]) v = [v stringValue];
+            if ([v isKindOfClass:NSString.class] && [v length]) { twab_replayLastVideoId = v; return v; }
+        }
+    }
+    return twab_replayLastVideoId;
+}
+
+// A comment node's fragment list and its key: native "message.messageFragments",
+// RN "message.fragments".
+static NSMutableDictionary *twab_replayFragmentsOwner(id node, NSString **keyOut) {
+    if (![node isKindOfClass:NSMutableDictionary.class]) return nil;
+    id msg = node[@"message"];
+    if (![msg isKindOfClass:NSMutableDictionary.class]) return nil;
+    for (NSString *k in @[@"messageFragments", @"fragments"])
+        if ([msg[k] isKindOfClass:NSArray.class]) { if (keyOut) *keyOut = k; return msg; }
+    return nil;
+}
+
+// Blocking (bg caller): the VOD owner's channel id, cached per video.
+static NSString *twab_replayOwnerId(NSURLRequest *original, NSString *videoId) {
+    @synchronized (twab_replayOwners()) { NSString *c = twab_replayOwners()[videoId]; if (c) return c; }
+    NSString *safe = [[videoId componentsSeparatedByCharactersInSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet] componentsJoinedByString:@""];
+    if (!safe.length) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://gql.twitch.tv/gql"]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 4;
+    for (NSString *h in @[@"Client-Id", @"Authorization", @"X-Device-Id", @"User-Agent"]) {
+        NSString *v = [original valueForHTTPHeaderField:h];
+        if (v) [req setValue:v forHTTPHeaderField:h];
+    }
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{ @"query": [NSString stringWithFormat:@"query{video(id:\"%@\"){owner{id}}}", safe] } options:0 error:nil];
+    __block NSString *owner = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [[twab_emoteAPISession() dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        id o = [j isKindOfClass:NSDictionary.class] ? j[@"data"][@"video"][@"owner"][@"id"] : nil;
+        if ([o isKindOfClass:NSString.class]) owner = o;
+        dispatch_semaphore_signal(done);
+    }] resume];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * NSEC_PER_SEC));
+    if (owner) @synchronized (twab_replayOwners()) { twab_replayOwners()[videoId] = owner; }
+    return owner;
+}
+
+// Rebuild one comment's fragments with emote fragments for custom words. The
+// message text stays byte-identical (only split), so Twitch's own emotes keep
+// their offsets; ours get real code-point from/to (inclusive end, as Twitch's
+// "emoteID;from;to" ids) into the same concatenated text.
+static NSMutableArray *twab_replaySplitFragments(NSArray *frags, NSString *room, NSDictionary *emoteTemplate, BOOL *changed) {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:frags.count];
+    NSUInteger pos = 0;  // code points into the whole message
+    for (id f in frags) {
+        if (![f isKindOfClass:NSDictionary.class]) { [out addObject:f]; continue; }
+        NSString *text = [f[@"text"] isKindOfClass:NSString.class] ? f[@"text"] : nil;
+        NSUInteger textLen = text ? twab_charCount(text, NSMakeRange(0, text.length)) : 0;
+        if ([f[@"emote"] isKindOfClass:NSDictionary.class] || !text.length) { [out addObject:f]; pos += textLen; continue; }
+        NSArray<NSString *> *words = [text componentsSeparatedByString:@" "];
+        NSMutableString *pending = [NSMutableString string];
+        BOOL any = NO;
+        NSMutableDictionary *(^textFrag)(NSString *) = ^NSMutableDictionary *(NSString *t) {
+            NSMutableDictionary *m = [f mutableCopy];
+            m[@"text"] = t;
+            m[@"emote"] = [NSNull null];
+            return m;
+        };
+        NSUInteger cursor = pos;  // code-point position of the current word
+        for (NSUInteger i = 0; i < words.count; i++) {
+            NSString *word = words[i];
+            NSUInteger wordLen = twab_charCount(word, NSMakeRange(0, word.length));
+            NSString *fake = wordLen ? twab_fakeIdForWord_inRoom(word, room) : nil;
+            if (!fake) {
+                [pending appendString:word];
+                if (i + 1 < words.count) [pending appendString:@" "];
+            } else {
+                any = YES;
+                if (pending.length) { [out addObject:textFrag([pending copy])]; [pending setString:@""]; }
+                NSMutableDictionary *emote = [emoteTemplate mutableCopy] ?: [NSMutableDictionary dictionary];
+                NSUInteger from = cursor, to = cursor + wordLen - 1;
+                emote[@"id"] = [NSString stringWithFormat:@"%@;%lu;%lu", fake, (unsigned long)from, (unsigned long)to];
+                emote[@"emoteID"] = fake;
+                if (emote[@"from"] || emoteTemplate) emote[@"from"] = @(from);
+                if (emote[@"to"] || emoteTemplate) emote[@"to"] = @(to);
+                if ([emote objectForKey:@"setID"]) emote[@"setID"] = [NSNull null];
+                NSMutableDictionary *ef = [f mutableCopy];
+                ef[@"text"] = word;
+                ef[@"emote"] = emote;
+                [out addObject:ef];
+                if (i + 1 < words.count) [pending appendString:@" "];
+            }
+            cursor += wordLen + 1;  // the space separator
+        }
+        pos += textLen;
+        if (!any) { [out addObject:f]; continue; }
+        if (pending.length) [out addObject:textFrag([pending copy])];
+        *changed = YES;
+    }
+    return out;
+}
+
+// ─── Replay wide-emote lookup ───────────────────────────────────────────────
+// Replay lines are laid out natively ("name: message" with each emote as an
+// attachment). Tweak.x asks, per attachment, which emote it is: we key each
+// injected comment by name + emote count + its text without emotes/spaces,
+// and keep its emote ids in order ("" for Twitch's own emotes).
+static NSCache *twab_replayEmoteMap(void) {
+    static NSCache *c;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ c = [NSCache new]; c.countLimit = 3000; });
+    return c;
+}
+
+static NSString *twab_squeeze(NSString *s) {
+    NSMutableString *m = [NSMutableString stringWithCapacity:s.length];
+    [s enumerateSubstringsInRange:NSMakeRange(0, s.length) options:NSStringEnumerationByComposedCharacterSequences
+                       usingBlock:^(NSString *ch, NSRange r, NSRange er, BOOL *stop) {
+        if ([ch rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound &&
+            ![ch isEqualToString:@"￼"] && ![ch isEqualToString:@"﻿"])
+            [m appendString:ch];
+    }];
+    return m;
+}
+
+NSString *twab_replayLineKey(NSString *name, NSUInteger emoteCount, NSString *text) {
+    return [NSString stringWithFormat:@"%@|%lu|%@", name.lowercaseString ?: @"", (unsigned long)emoteCount, twab_squeeze(text ?: @"")];
+}
+
+static void twab_recordReplayLine(NSDictionary *node, NSArray *frags) {
+    NSMutableArray *ids = [NSMutableArray array];
+    NSMutableString *text = [NSMutableString string];
+    BOOL ours = NO;
+    for (id f in frags) {
+        if (![f isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *em = [f[@"emote"] isKindOfClass:NSDictionary.class] ? f[@"emote"] : nil;
+        if (em) {
+            NSString *eid = [em[@"emoteID"] isKindOfClass:NSString.class] ? em[@"emoteID"] : @"";
+            BOOL mine = twab_entryForFakeId(eid) != nil;
+            ours |= mine;
+            [ids addObject:mine ? eid : @""];
+        } else if ([f[@"text"] isKindOfClass:NSString.class]) {
+            [text appendString:f[@"text"]];
+        }
+    }
+    if (!ours) return;
+    NSDictionary *who = [node[@"commenter"] isKindOfClass:NSDictionary.class] ? node[@"commenter"] : nil;
+    for (NSString *k in @[@"displayName", @"login"]) {
+        NSString *name = [who[k] isKindOfClass:NSString.class] ? who[k] : nil;
+        if (name.length) [twab_replayEmoteMap() setObject:ids forKey:twab_replayLineKey(name, ids.count, text)];
+    }
+}
+
+// Emote ids for a laid-out replay line (see above), or nil.
+NSArray<NSString *> *twab_replayEmoteIds(NSString *key) {
+    return [twab_replayEmoteMap() objectForKey:key];
+}
+
+void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(NSData *out)) {
+    if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled] || !data.length) { done(data); return; }
+    NSString *videoId = twab_replayVideoId(request);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *room = videoId ? twab_replayOwnerId(request, videoId) : nil;
+        if (room) {
+            twab_loadChannelEmotes(room);
+            // First page of a VOD can beat the channel set; give it a moment.
+            for (int i = 0; i < 25; i++) {
+                __block NSUInteger n = 0;
+                dispatch_sync(twab_emoteQueue(), ^{ n = twab_roomFakeIds()[room].count; });
+                if (n) break;
+                usleep(100000);
+            }
+        }
+        id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+        NSUInteger touched = 0;
+        // Type-checked walk: error pages carry `"comments": null` (NSNull).
+        id (^dictAt)(id, NSString *) = ^id(id obj, NSString *key) {
+            id v = [obj isKindOfClass:NSDictionary.class] ? obj[key] : nil;
+            return [v isKindOfClass:NSDictionary.class] ? v : nil;
+        };
+        for (id op in ([root isKindOfClass:NSArray.class] ? root : (root ? @[root] : @[]))) {
+            id comments = dictAt(dictAt(dictAt(op, @"data"), @"video"), @"comments");
+            NSArray *edges = [comments[@"edges"] isKindOfClass:NSArray.class] ? comments[@"edges"] : nil;
+            if (!edges) continue;
+            // A real Twitch emote on the page gives the exact emote shape.
+            static NSDictionary *knownEmote;  // remembered across pages
+            NSDictionary *emoteTemplate = nil;
+            BOOL typed = NO;
+            for (id e in edges) {
+                NSString *key = nil;
+                NSMutableDictionary *owner = twab_replayFragmentsOwner(dictAt(e, @"node"), &key);
+                for (id f in (key ? owner[key] : nil)) {
+                    if (![f isKindOfClass:NSDictionary.class]) continue;
+                    if (f[@"__typename"]) typed = YES;
+                    if (!emoteTemplate && [f[@"emote"] isKindOfClass:NSDictionary.class]) emoteTemplate = f[@"emote"];
+                }
+                if (emoteTemplate) break;
+            }
+            if (emoteTemplate && !knownEmote) knownEmote = emoteTemplate;
+            if (!emoteTemplate) emoteTemplate = knownEmote;
+            if (!emoteTemplate && typed) emoteTemplate = @{ @"__typename": @"EmbeddedEmote" };
+            for (id e in edges) {
+                NSString *key = nil;
+                NSMutableDictionary *msg = twab_replayFragmentsOwner(dictAt(e, @"node"), &key);
+                if (!msg || !key) continue;
+                BOOL changed = NO;
+                NSMutableArray *rebuilt = twab_replaySplitFragments(msg[key], room, emoteTemplate, &changed);
+                if (changed) { msg[key] = rebuilt; touched++; twab_recordReplayLine(dictAt(e, @"node"), rebuilt); }
+            }
+        }
+        NSData *out = touched ? ([NSJSONSerialization dataWithJSONObject:root options:0 error:nil] ?: data) : data;
+        static int logs = 0;
+        if (logs < 5) { logs++;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay video=%{public}@ room=%{public}@: emotes added to %lu comments",
+                   videoId ?: @"?", room ?: @"?", (unsigned long)touched);
+        }
+        done(out);
+    });
 }
 
 %ctor {

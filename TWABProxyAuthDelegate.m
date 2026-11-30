@@ -4,6 +4,7 @@
 #import <stdatomic.h>
 
 extern void twab_checkPlaylistForAds(NSData *data, NSURLRequest *request);
+extern NSData *twab_subVodApply(NSData *data, NSURLRequest *request);
 
 // IVSPlayerURLSessionDelegate tracks requests by taskIdentifier and answers a response
 // it can't find with "cancel" (-[IVSPlayerURLSessionDelegate
@@ -89,6 +90,7 @@ didReceiveResponse:(NSURLResponse *)response
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     twab_checkPlaylistForAds(data, dataTask.currentRequest);
+    data = twab_subVodApply(data, dataTask.currentRequest);
     if ([self.inner respondsToSelector:_cmd])
         [(id<NSURLSessionDataDelegate>)self.inner URLSession:session dataTask:twab_taskForInner(dataTask) didReceiveData:data];
 }

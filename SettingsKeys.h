@@ -95,6 +95,24 @@ extern NSString *const TWABKeyBlockTracking;
 // Jump to Live) on the live player, playing the stream's in-progress VOD.
 // Experimental (Twitch hasn't released it), default NO.
 extern NSString *const TWABKeyStreamRewind;
+// NSInteger - Default Quality: 0 = Twitch Default, TWABQualitySource = highest,
+// otherwise the number of lines (1080, 720, ...).
+extern NSString *const TWABKeyDefaultQuality;
+// NSInteger - the same on cellular: 0 = same as Wi-Fi,
+// TWABQualityTwitchOnCellular = Twitch Default.
+extern NSString *const TWABKeyDefaultQualityCellular;
+enum { TWABQualityTwitchOnCellular = 1, TWABQualitySource = 99999 };
+// BOOL - Sub-only VODs: when a VOD's usher playlist is refused (sub-only),
+// rebuild it from the CDN so it plays. Experimental, default NO.
+extern NSString *const TWABKeySubOnlyVODs;
+// BOOL - Unmute VODs: put the original (with sound) back for muted VOD
+// segments while the CDN still has it. Experimental, default NO; read when
+// sessions are made, so it takes a restart.
+extern NSString *const TWABKeyUnmuteVODs;
+// BOOL - Recover VODs: list a channel's unlisted and deleted broadcasts (stream
+// ids from a third-party index) and rebuild them from the CDN while it still has
+// them. Experimental, default NO; read when sessions are made (needs a restart).
+extern NSString *const TWABKeyRecoverVODs;
 
 // Country names of the built-in proxies, in the same order as the addresses
 // in the default proxy list.

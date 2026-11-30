@@ -5,6 +5,58 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.28 — November 30, 2026
+
+**7TV, BTTV and FFZ emotes in VOD chat replay.** The chat that plays alongside
+a past broadcast now shows the channel's 7TV, BTTV and FFZ emotes, just like
+live chat. Wide emotes show at their full width. Uses your existing Third-Party
+Emotes setting.
+
+**Recover VODs.** A channel's unlisted and deleted past broadcasts now show up in
+its Videos list and play, as long as the video is still on Twitch's servers.
+They play at your Default Quality, and Unmute VODs works on them too. Experimental
+and off by default: turn it on in Settings → Home & Playback → Past Broadcasts
+(VODs) → Recover VODs, then
+restart Twitch.
+
+**Fewer VODs that refuse to play.** Normal past broadcasts no longer get caught up
+in the experimental VOD features, and Unmute VODs goes easier on Twitch's
+servers, so videos should load more reliably. Muted-for-music sections on VODs
+that use the newer video format now turn green when their sound is back.
+
+**Watch sub-only VODs.** Past broadcasts that are limited to subscribers now
+play. It works while the video is still on Twitch's servers, and plays at your
+Default Quality (the Wi‑Fi or cellular one, whichever you're on). Experimental
+and off by default: turn it on in Settings → Home & Playback → Past Broadcasts
+(VODs) → Watch Sub-Only VODs, then restart Twitch.
+
+**Unmute VODs.** Parts of a past broadcast that Twitch muted for music get
+their sound back, as long as Twitch still has the original audio (usually for
+a day or two after the stream). Sections with their sound back show in green
+on the seek bar instead of red. Some qualities keep more than others, so a
+section may be restored at one quality and not another. It's experimental and
+off by default: turn it on in Settings → Home & Playback → Past Broadcasts
+(VODs) → Unmute VODs, then
+restart Twitch.
+
+**Emote info for 7TV, BTTV and FFZ emotes.** Tapping one used to say "Error
+loading emote data". It now shows the emote, its name, where it's from and,
+for 7TV and FFZ, who made it.
+
+**Past Broadcasts settings screen.** The VOD options (Unmute VODs, Watch
+Sub-Only VODs, Recover VODs) now live on their own screen under Settings → Home
+& Playback → Past Broadcasts (VODs), so the main settings list stays short. The
+first time you turn on Watch Sub-Only VODs you'll get a quick reminder to
+support the streamer.
+
+**Default Quality.** Pick the quality streams open in, so you don't have to set
+it every time. If a stream doesn't have it, you get the next one down, and your
+choice is never forgotten. You can pick a different one for cellular. Changing
+the quality on a stream still works and only affects that stream. It's in
+Settings → Home & Playback, and stays on Twitch Default until you change it.
+
+---
+
 ## v0.1.27 — November 28, 2026
 
 **Stream Rewind.** Rewind a live stream without leaving it. Drag the bar on

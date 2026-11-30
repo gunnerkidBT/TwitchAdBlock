@@ -736,6 +736,16 @@ static NSData *twab_fitEmoteImage(NSURL *url, NSData *data) {
 // Delegate path: emote images arrive in chunks; hold them until the task
 // completes, then deliver the (padded) whole image in one go.
 extern NSData *twab_injectChatEmoteSets(NSData *data, NSURLRequest *request);
+extern void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
+extern void twab_recoveryVideoByIdentifier(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
+extern void twab_recoveryVodToken(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
+extern void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
+// EmoteCard.m
+extern BOOL twab_emoteCardIsOurs(NSURLRequest *request);
+extern void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData *filled));
+extern NSAttributedString *twab_emoteCardLabelText(NSAttributedString *text);
+// SubVOD.x
+extern NSData *twab_subVodApply(NSData *data, NSURLRequest *request);
 static char twab_emoteBufferKey, twab_emoteFlushingKey, twab_emoteStartKey, twab_wholeResponseHeldKey;
 
 // Hide Leaderboard: this response can arrive in several chunks, which can't be
@@ -971,6 +981,63 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
     });
     return YES;
   }
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) &&
+      (twab_requestNamesOperation(task.originalRequest, @"VideoCommentsByContentOffset") ||
+       twab_requestNamesOperation(task.originalRequest, @"VideoCommentsByCursor") ||
+       twab_requestNamesOperation(task.originalRequest, @"SkylineVodChatReplayComments"))) {
+    if (task.error) { twab_deliverEmote(delegate, session, task, buf); complete(); return YES; }
+    twab_injectReplayEmotes([buf copy], task.originalRequest, ^(NSData *out) {
+      void (^finish)(void) = ^{ twab_deliverEmote(delegate, session, task, out); complete(); };
+      NSOperationQueue *q = session.delegateQueue;
+      if (q) [q addOperationWithBlock:finish]; else dispatch_async(dispatch_get_main_queue(), finish);
+    });
+    return YES;
+  }
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
+      [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+      twab_requestNamesOperation(task.originalRequest, @"VideoByIdentifier")) {
+    twab_recoveryVideoByIdentifier([buf copy], task.originalRequest, ^(NSData *out) {
+      void (^finish)(void) = ^{ twab_deliverEmote(delegate, session, task, out); complete(); };
+      NSOperationQueue *q = session.delegateQueue;
+      if (q) [q addOperationWithBlock:finish]; else dispatch_async(dispatch_get_main_queue(), finish);
+    });
+    return YES;
+  }
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
+      [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+      twab_requestNamesOperation(task.originalRequest, @"VodAccessToken")) {
+    twab_recoveryVodToken([buf copy], task.originalRequest, ^(NSData *out) {
+      void (^finish)(void) = ^{ twab_deliverEmote(delegate, session, task, out); complete(); };
+      NSOperationQueue *q = session.delegateQueue;
+      if (q) [q addOperationWithBlock:finish]; else dispatch_async(dispatch_get_main_queue(), finish);
+    });
+    return YES;
+  }
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
+      [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+      (twab_requestNamesOperation(task.originalRequest, @"ChannelProfileVideos") ||
+       twab_requestNamesOperation(task.originalRequest, @"VideosListVideos"))) {
+    twab_recoveryInjectVideos([buf copy], task.originalRequest, ^(NSData *out) {
+      void (^finish)(void) = ^{ twab_deliverEmote(delegate, session, task, out); complete(); };
+      NSOperationQueue *q = session.delegateQueue;
+      if (q) [q addOperationWithBlock:finish];
+      else dispatch_async(dispatch_get_main_queue(), finish);
+    });
+    return YES;
+  }
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
+      twab_emoteCardIsOurs(task.originalRequest)) {
+    twab_emoteCardFill([buf copy], task.originalRequest, ^(NSData *filled) {
+      void (^finish)(void) = ^{
+        twab_deliverEmote(delegate, session, task, filled);
+        complete();
+      };
+      NSOperationQueue *q = session.delegateQueue;
+      if (q) [q addOperationWithBlock:finish];
+      else dispatch_async(dispatch_get_main_queue(), finish);
+    });
+    return YES;
+  }
   if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey)) {
     NSData *edited = [buf twab_dataHidingLeaderboardsForRequest:task.originalRequest];
     if (twab_requestNamesOperation(task.originalRequest, @"ChatEmoteSets"))
@@ -1017,6 +1084,27 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
       [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)])
     return twab_bufferEmoteChunk(data, dataTask);
   if (objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey)) return data;
+  // Recover VODs: buffer the whole VideoByIdentifier response (any delegate that
+  // reports completion) so a recovered id's null can be replaced and re-delivered
+  // at full length — rewriting it in place would be cut off by Content-Length.
+  if ([tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+      !objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
+      (twab_requestNamesOperation(dataTask.originalRequest, @"VideoByIdentifier") ||
+       twab_requestNamesOperation(dataTask.originalRequest, @"VodAccessToken")) &&
+      [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
+    objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return twab_bufferEmoteChunk(data, dataTask);
+  }
+  // Custom emotes in VOD chat replay: buffer the whole comments page.
+  if ([tweakDefaults boolForKey:TWABKeyEmotesEnabled] &&
+      !objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
+      (twab_requestNamesOperation(dataTask.originalRequest, @"VideoCommentsByContentOffset") ||
+       twab_requestNamesOperation(dataTask.originalRequest, @"VideoCommentsByCursor") ||
+       twab_requestNamesOperation(dataTask.originalRequest, @"SkylineVodChatReplayComments")) &&
+      [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
+    objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return twab_bufferEmoteChunk(data, dataTask);
+  }
   if ([delegate isKindOfClass:objc_getClass("RCTHTTPRequestHandler")]) {
     BOOL needHold = NO;
     if ([tweakDefaults boolForKey:TWABKeyHideLeaderboard] &&
@@ -1045,6 +1133,11 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
     if (!needHold && [tweakDefaults boolForKey:TWABKeyStreamRewind] &&
         twab_requestNamesOperation(dataTask.originalRequest, @"NativeChannelLiveQuery"))
       needHold = YES;  // Stream Rewind: fill in the live VOD
+    if (!needHold && [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+        (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileVideos") ||
+         twab_requestNamesOperation(dataTask.originalRequest, @"VideosListVideos")))
+      needHold = YES;  // Recover VODs: add the channel's hidden broadcasts
+    if (!needHold && twab_emoteCardIsOurs(dataTask.originalRequest)) needHold = YES;
     if (needHold) {
       objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
       return twab_bufferEmoteChunk(data, dataTask);
@@ -1291,7 +1384,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-  %orig(session, dataTask, twab_filteredFeedData(self, data, dataTask));
+  %orig(session, dataTask, twab_subVodApply(twab_filteredFeedData(self, data, dataTask), dataTask.currentRequest));
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     didCompleteWithError:(NSError *)error {
@@ -1306,7 +1399,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-  %orig(session, dataTask, twab_filteredFeedData(self, data, dataTask));
+  %orig(session, dataTask, twab_subVodApply(twab_filteredFeedData(self, data, dataTask), dataTask.currentRequest));
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     didCompleteWithError:(NSError *)error {
@@ -1323,7 +1416,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-  %orig(session, dataTask, twab_filteredFeedData(self, data, dataTask));
+  %orig(session, dataTask, twab_subVodApply(twab_filteredFeedData(self, data, dataTask), dataTask.currentRequest));
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     didCompleteWithError:(NSError *)error {
@@ -1804,7 +1897,7 @@ static BOOL twab_isChatMessageLine(NSString *str) {
 
 %hook RCTTextLayoutManager
 - (NSAttributedString *)_nsAttributedStringFromAttributedString:(const void *)attributedString {
-  NSAttributedString *result = %orig;
+  NSAttributedString *result = twab_emoteCardLabelText(%orig);
   if (result.length) {
     twab_widenMarkedAttachments(result);
     twab_widenSentAttachments(result);
@@ -2225,6 +2318,244 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
   twab_restoreWideEmote(v);
   %orig;
 }
+%end
+
+// ─── Wide emotes in VOD chat replay ─────────────────────────────────────────
+// Replay is drawn natively: each emote is a MessageStringImageDataAttachment
+// given a square slot. Wide 3rd-party emotes arrive padded to square (see
+// twab_padEmoteToSquare), so the padding rows tell us the real shape: crop
+// them off and widen the slot to match.
+
+// Height/width of the visible band of `img` (rows with any alpha, across all
+// frames), or 0 if the image isn't square-padded wide.
+static CGFloat twab_bandFraction(UIImage *img, CGRect *bandOut) {
+  NSArray<UIImage *> *frames = img.images.count ? img.images : @[img];
+  CGImageRef first = frames.firstObject.CGImage;
+  if (!first) return 0;
+  size_t w = CGImageGetWidth(first), h = CGImageGetHeight(first);
+  // Twitch's own emotes come at exactly 112 px; ours are any other size.
+  if (!w || !h || w != h || w == 112 || w > 1024) return 0;
+  uint8_t *px = malloc(w * h * 4);
+  if (!px) return 0;
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  size_t top = h, bottom = 0;
+  NSUInteger step = MAX((NSUInteger)1, frames.count / 12);
+  for (NSUInteger fi = 0; fi < frames.count; fi += step) {
+    CGImageRef cg = frames[fi].CGImage;
+    if (!cg || CGImageGetWidth(cg) != w || CGImageGetHeight(cg) != h) continue;
+    memset(px, 0, w * h * 4);
+    CGContextRef ctx = CGBitmapContextCreate(px, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (!ctx) continue;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    for (size_t y = 0; y < h; y++) {
+      const uint8_t *row = px + y * w * 4;
+      for (size_t x = 0; x < w; x++) if (row[x * 4 + 3]) { if (y < top) top = y; if (y > bottom) bottom = y; break; }
+    }
+  }
+  CGColorSpaceRelease(cs);
+  free(px);
+  if (top >= bottom) return 0;
+  size_t bandH = bottom - top + 1;
+  // Padding is centred: the band must sit in the middle (±2 px).
+  long gapTop = (long)top, gapBottom = (long)(h - 1 - bottom);
+  if (labs(gapTop - gapBottom) > 2) return 0;
+  CGFloat frac = (CGFloat)bandH / (CGFloat)h;
+  if (frac > 0.8) return 0;  // ratio under 1.25: leave square
+  if (bandOut) *bandOut = CGRectMake(0, top, w, bandH);
+  return frac;
+}
+
+// Replay's MessageStringView lays the text out with TextKit (emotes are
+// plain NSTextAttachments with square bounds) and draws each emote in an
+// ImageAttachmentLayer that stretches the image to the slot.
+
+static char twab_layerShapeKey;
+
+// Wide ratio of `img` (0 = not wide) and the part of it to show (unit rect).
+static CGFloat twab_layerImageShape(CALayer *layer, CGImageRef img, CGRect *unitOut) {
+  size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+  if (!w || !h) return 0;
+  NSArray *cached = objc_getAssociatedObject(layer, &twab_layerShapeKey);
+  if (cached && [cached[0] unsignedLongValue] == w && [cached[1] unsignedLongValue] == h) {
+    if (unitOut) *unitOut = [cached[3] CGRectValue];
+    return [cached[2] doubleValue];
+  }
+  CGFloat q = 0;
+  CGRect unit = CGRectMake(0, 0, 1, 1);
+  if ((CGFloat)w / h >= 1.25) {
+    q = (CGFloat)w / h;
+  } else {
+    CGRect band = CGRectZero;
+    CGFloat frac = twab_bandFraction([UIImage imageWithCGImage:img], &band);
+    if (frac > 0) { q = 1.0 / frac; unit = CGRectMake(0, band.origin.y / h, 1, band.size.height / h); }
+  }
+  q = fmin(q, 6.0);
+  objc_setAssociatedObject(layer, &twab_layerShapeKey,
+      @[@(w), @(h), @(q), [NSValue valueWithCGRect:unit]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (unitOut) *unitOut = unit;
+  return q;
+}
+
+// The image itself is on a sublayer (static or animated) of the
+// ImageAttachmentLayer; the attachment layer's frame is the text slot.
+static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h);
+
+static void twab_replayLayerGotImage(CALayer *imgLayer, id contents) {
+  static Class attCls;
+  if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
+  if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != CGImageGetTypeID()) return;
+  CALayer *slot = nil;
+  int k = 0;
+  for (CALayer *l = imgLayer; l && k < 4; l = l.superlayer, k++)
+    if ([l isKindOfClass:attCls]) { slot = l; break; }
+  if (!slot) return;
+  CGRect unit = CGRectMake(0, 0, 1, 1);
+  CGFloat q = twab_layerImageShape(imgLayer, (__bridge CGImageRef)contents, &unit);
+  if (q <= 0) return;
+  CGRect sf = slot.frame;
+  if (sf.size.height > 20 && sf.size.width < sf.size.height * 1.15 && twab_slotTextWidth(slot, sf.size.height) > 0)
+    slot.frame = sf;  // runs through the setFrame: hook above, which widens it
+  if (!CGRectEqualToRect(imgLayer.contentsRect, unit)) {
+    // No implicit animation: it would copy Twitch's Swift layer for the
+    // presentation tree, which Twitch's layer class traps on.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    imgLayer.contentsRect = unit;
+    [CATransaction commit];
+  }
+}
+
+extern NSString *twab_replayLineKey(NSString *name, NSUInteger emoteCount, NSString *text);
+extern NSArray<NSString *> *twab_replayEmoteIds(NSString *key);
+
+// Give a replay emote its real width the first time TextKit lays the line
+// out: find the line's "name: " prefix, count which emote in the message this
+// attachment is, and look it up in what Emotes.x recorded for that comment.
+static CGFloat twab_replayAttachmentRatioAt(NSString *str, NSUInteger idx, BOOL *found) {
+  if (idx >= str.length || [str characterAtIndex:idx] != 0xFFFC) return 0;
+  if ([str rangeOfString:@"⁩"].location != NSNotFound) return 0;  // RN live chat line
+  NSRange colon = [str rangeOfString:@": "];
+  if (colon.location == NSNotFound || idx < NSMaxRange(colon)) return 0;
+  NSUInteger nameEnd = colon.location, nameStart = nameEnd;
+  while (nameStart > 0) {
+    unichar c = [str characterAtIndex:nameStart - 1];
+    if (c == ' ' || c == 0xFFFC || c == 0xFEFF) break;
+    nameStart--;
+  }
+  if (nameStart == nameEnd) return 0;
+  NSString *name = [str substringWithRange:NSMakeRange(nameStart, nameEnd - nameStart)];
+  NSUInteger msgStart = NSMaxRange(colon);
+  NSString *msg = [str substringFromIndex:msgStart];
+  NSUInteger total = 0, k = 0;
+  for (NSUInteger i = msgStart; i < str.length; i++) {
+    if ([str characterAtIndex:i] != 0xFFFC) continue;
+    if (i < idx) k++;
+    total++;
+  }
+  NSString *key = twab_replayLineKey(name, total, msg);
+  NSArray<NSString *> *ids = twab_replayEmoteIds(key);
+  if (!ids) return 0;
+  if (found) *found = YES;
+  return k < ids.count ? twab_wideRatioForEmoteId(ids[k]) : 0;
+}
+
+%hook NSTextAttachment
+- (CGRect)attachmentBoundsForTextContainer:(NSTextContainer *)tc proposedLineFragment:(CGRect)frag
+                             glyphPosition:(CGPoint)pos characterIndex:(NSUInteger)idx {
+  CGRect r = %orig;
+  if (r.size.height <= 0 || fabs(r.size.width - r.size.height) > 1) return r;
+  // Decide once per attachment: Twitch measures a line and draws it in
+  // separate passes, and both must agree on every emote's width.
+  static char decidedKey;
+  NSNumber *decided = objc_getAssociatedObject(self, &decidedKey);
+  CGFloat q;
+  if (decided) {
+    q = decided.doubleValue;
+  } else {
+    NSString *str = [tc.layoutManager.textStorage.string copy];
+    BOOL found = NO;
+    q = str.length ? twab_replayAttachmentRatioAt(str, idx, &found) : 0;
+    // Only lock in an answer once the line is recognised (a measuring pass
+    // can see the text without its "name: " prefix).
+    if (found) objc_setAssociatedObject(self, &decidedKey, @(q), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  if (q > 0) {
+    r.size.width = round(r.size.height * q);
+    // Twitch sizes the emote's image layer from the attachment's own bounds.
+    NSTextAttachment *me = (NSTextAttachment *)self;
+    CGRect b = me.bounds;
+    if (b.size.height > 0 && fabs(b.size.width - r.size.width) > 0.5) {
+      b.size.width = r.size.width;
+      me.bounds = b;
+    }
+  }
+  return r;
+}
+%end
+
+static id twab_ivarObj(id obj, const char *name) {
+  if (!obj) return nil;
+  Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+  return iv ? object_getIvar(obj, iv) : nil;
+}
+
+// Width the text left for the emote drawn by `slot`: the Nth image layer in
+// a line draws the Nth attachment (whose bounds the hook above widened).
+static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h) {
+  static Class attCls;
+  if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
+  CALayer *msl = slot.superlayer;
+  if (!msl || h <= 0) return 0;
+  NSUInteger idx = 0;
+  BOOL found = NO;
+  for (CALayer *l in msl.sublayers) {
+    if (![l isKindOfClass:attCls]) continue;
+    if (l == slot) { found = YES; break; }
+    idx++;
+  }
+  if (!found) return 0;
+  id engine = twab_ivarObj(msl, "$__lazy_storage_$_layoutEngine");
+  NSLayoutManager *lm = twab_ivarObj(engine, "layoutManager");
+  if (![lm isKindOfClass:NSLayoutManager.class]) return 0;
+  NSTextStorage *ts = lm.textStorage;
+  __block NSUInteger n = 0;
+  __block CGFloat w = 0;
+  [ts enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, ts.length) options:0
+              usingBlock:^(NSTextAttachment *att, NSRange r, BOOL *stop) {
+    if (![att isKindOfClass:NSTextAttachment.class]) return;
+    if (n++ != idx) return;
+    CGRect b = att.bounds;
+    if (fabs(b.size.height - h) < 1.5 && b.size.width > b.size.height * 1.15) w = b.size.width;
+    *stop = YES;
+  }];
+  return w;
+}
+
+%hook _TtC6Twitch20ImageAttachmentLayer
+- (void)setFrame:(CGRect)frame {
+  CGFloat w = (frame.size.height > 20 && frame.size.width < frame.size.height * 1.15)
+              ? twab_slotTextWidth((CALayer *)self, frame.size.height) : 0;
+  if (w > 0) {
+    frame.size.width = w;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    %orig(frame);
+    [CATransaction commit];
+    return;
+  }
+  %orig;
+}
+%end
+
+%hook _TtC6Twitch26StaticImageAttachmentLayer
+- (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
+%end
+%hook _TtC6Twitch28AnimatedImageAttachmentLayer
+- (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
+%end
+%hook _TtC6Twitch18AnimatedImageLayer
+- (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
 %end
 
 // Block ads in following tab.

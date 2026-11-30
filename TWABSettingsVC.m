@@ -86,6 +86,9 @@ extern void twab_reloadEmotes(void);
 // as a newline-joined string). Each entry is one proxy address; the
 // order is the fallback order used by twab_effectiveProxyAddresses().
 @property (nonatomic, strong) NSMutableArray<NSString *> *proxies;
+// When set, this instance is the "Past Broadcasts" sub-screen: one section with
+// the three VOD-playback toggles, pushed from Home & Playback.
+@property (nonatomic, assign) BOOL vodPage;
 @end
 
 @implementation TWABSettingsVC
@@ -149,7 +152,7 @@ extern void twab_reloadEmotes(void);
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"TwitchMods";
+    if (!self.vodPage) self.title = @"TwitchMods";
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
     // Dragging the table dismisses the keyboard, which also fires
     // textFieldDidEndEditing — useful since plain taps on switches/cells
@@ -168,12 +171,24 @@ extern void twab_reloadEmotes(void);
 //   0: Ad Blocking: ad block + block tracking
 //   1: Proxy (only when ad block is on): proxy, custom proxy, servers, skip list
 //   2: Chat: auto-claim, emotes, keep deleted, sizes, reload emotes
-//   3: Home & Playback: launch screen, keep live feed playing, stream rewind
+//   3: Home & Playback: launch screen, keep live feed playing, stream rewind, default quality
 //   4: Declutter: Stream
 //   5: Declutter: Chat (Community Highlights sub-options while it's on)
 //   6: Declutter: Feeds & Tabs
 //   7: Tools: export / import
 //   8: version footer (no rows)
+
+static NSArray<NSNumber *> *twab_qualityOptions(BOOL cellular) {
+    NSArray *fixed = @[@(TWABQualitySource), @1080, @720, @480, @360, @160];
+    return [(cellular ? @[@0, @(TWABQualityTwitchOnCellular)] : @[@0]) arrayByAddingObjectsFromArray:fixed];
+}
+
+static NSString *twab_qualityTitle(NSInteger value, BOOL cellular) {
+    if (value == 0 && cellular) return LOC(@"settings.quality.same", @"Same as Wi-Fi");
+    if (value <= TWABQualityTwitchOnCellular) return LOC(@"settings.quality.default", @"Twitch Default");
+    if (value == TWABQualitySource) return LOC(@"settings.quality.source", @"Source (highest)");
+    return [NSString stringWithFormat:@"%ldp", (long)value];
+}
 
 // Launch Screen options. tabIndex < 0 means "use Twitch's default" (both
 // keys cleared). subTabIndex < 0 means "don't override sub-tab".
@@ -207,10 +222,11 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 #define TWAB_LAUNCH_OPT_COUNT (sizeof(kLaunchOpts) / sizeof(kLaunchOpts[0]))
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 9;
+    return self.vodPage ? 1 : 9;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (self.vodPage) return 3;  // unmute, sub-only, recover
     switch (section) {
         case 0: return 2;  // ad block toggle + block tracking
         case 1:
@@ -220,7 +236,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
             // + "Add proxy" row) + status + whitelist
             return self.customProxyEnabled ? (3 + (NSInteger)self.proxies.count + 2) : 4;
         case 2: return [self chatRowCount];
-        case 3: return 3;  // launch dropdown + watch-limit + stream rewind
+        case 3: return 6;  // launch, watch-limit, stream rewind, quality, cellular quality, Past Broadcasts (sub-screen)
         case 4:
         case 5:
         case 6: return (NSInteger)[self declutterRowsForSection:section].count;
@@ -233,6 +249,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 // Category title above each section. Proxy header is suppressed when ad block
 // is off (the section collapses to 0 rows, so a lone header would float).
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (self.vodPage) return LOC(@"settings.section.pastvods", @"Past Broadcasts");
     switch (section) {
         case 0: return LOC(@"settings.section.adblock", @"Ad Blocking");
         case 1: return self.adblockEnabled ? LOC(@"settings.section.proxy", @"Proxy") : nil;
@@ -279,6 +296,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.vodPage) return [self vodFeatureCell:indexPath.row];
     switch (indexPath.section) {
         case 0:
             if (indexPath.row == 1)
@@ -352,6 +370,12 @@ static const TWABLaunchOpt kLaunchOpts[] = {
                                  destructive:NO disclosure:NO identifier:@"ReloadEmotesCell"];
         case 3:
             if (indexPath.row == 0) return [self launchScreenDropdownCell];
+            if (indexPath.row == 3 || indexPath.row == 4) return [self qualityMenuCellForCellular:indexPath.row == 4];
+            if (indexPath.row == 5)
+                return [self actionCellWithTitle:LOC(@"settings.pastvods.title", @"Past Broadcasts (VODs)")
+                                        subtitle:LOC(@"settings.pastvods.desc",
+                                                     @"Unmute muted music, watch sub-only VODs, and recover unlisted and deleted ones.")
+                                     destructive:NO disclosure:YES identifier:@"PastVODsCell"];
             if (indexPath.row == 2)
                 return [self switchCellWithTitle:LOC(@"settings.streamrewind.title", @"Stream Rewind (Experimental)")
                                         subtitle:LOC(@"settings.streamrewind.desc2",
@@ -591,6 +615,13 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (!self.vodPage && indexPath.section == 3 && indexPath.row == 5) {
+        TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
+        vc.vodPage = YES;
+        vc.title = LOC(@"settings.pastvods.title", @"Past Broadcasts (VODs)");
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
     if (indexPath.section == 1 && self.adblockEnabled && self.proxyEnabled &&
         indexPath.row == [self statusRowIndex] + 1) {
         [self presentWhitelistEditor];
@@ -621,6 +652,17 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
         [self presentLaunchScreenPicker:[tableView cellForRowAtIndexPath:indexPath]];
+        return;
+    }
+    if (indexPath.section == 3 && (indexPath.row == 3 || indexPath.row == 4)) {
+        // iOS 13 (no menus): tapping steps to the next option.
+        BOOL cellular = indexPath.row == 4;
+        NSArray *options = twab_qualityOptions(cellular);
+        NSString *key = cellular ? TWABKeyDefaultQualityCellular : TWABKeyDefaultQuality;
+        NSUInteger i = [options indexOfObject:@([tweakDefaults integerForKey:key])];
+        i = i == NSNotFound ? 0 : (i + 1) % options.count;
+        [tweakDefaults setInteger:[options[i] integerValue] forKey:key];
+        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
         return;
     }
     if (indexPath.section == 7) {
@@ -802,6 +844,30 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         cell.detailTextLabel.textColor = [UIColor grayColor];
     }
     return cell;
+}
+
+// The three VOD-playback toggles, shown on the "Past Broadcasts" sub-screen.
+- (UITableViewCell *)vodFeatureCell:(NSInteger)row {
+    if (row == 0)
+        return [self switchCellWithTitle:LOC(@"settings.unmutevods.title", @"Unmute VODs (Experimental)")
+                                subtitle:LOC(@"settings.unmutevods.desc",
+                                             @"Bring back the sound on parts of a VOD Twitch muted for music, while Twitch still has the original (usually a day or two after the stream). Restart Twitch after turning it on or off.")
+                                      on:[tweakDefaults boolForKey:TWABKeyUnmuteVODs]
+                                  action:@selector(unmuteVODsSwitchChanged:)
+                              identifier:@"UnmuteVODsSwitch"];
+    if (row == 1)
+        return [self switchCellWithTitle:LOC(@"settings.subonlyvods.title", @"Watch Sub-Only VODs (Experimental)")
+                                subtitle:LOC(@"settings.subonlyvods.desc",
+                                             @"Play past broadcasts that are limited to subscribers. Works while the video is still on Twitch's servers. Restart Twitch after turning it on or off.")
+                                      on:[tweakDefaults boolForKey:TWABKeySubOnlyVODs]
+                                  action:@selector(subOnlyVODsSwitchChanged:)
+                              identifier:@"SubOnlyVODsSwitch"];
+    return [self switchCellWithTitle:LOC(@"settings.recovervods.title", @"Recover VODs (Experimental)")
+                            subtitle:LOC(@"settings.recovervods.desc",
+                                         @"Show a channel's unlisted and deleted past broadcasts and play them while Twitch's servers still have the video. Uses a third-party index to find them. Restart Twitch after turning it on or off.")
+                                  on:[tweakDefaults boolForKey:TWABKeyRecoverVODs]
+                              action:@selector(recoverVODsSwitchChanged:)
+                          identifier:@"RecoverVODsSwitch"];
 }
 
 - (UITableViewCell *)proxyStatusCell {
@@ -1310,6 +1376,11 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (self.vodPage)
+        return LOC(@"settings.pastvods.footer",
+                   @"Experimental. These work only while the video is still on Twitch's "
+                   @"servers, usually a day or two after the stream. If a creator's work "
+                   @"is worth watching, support them — subscribe or leave a tip.");
     if (section == 1 && self.adblockEnabled && self.proxyEnabled && self.customProxyEnabled)
         return LOC(@"settings.proxy.footer.multi2",
                    @"Streams are spread over the proxies that work, and move off one "
@@ -1326,7 +1397,7 @@ static BOOL twab_hasDeferredMenus(void) {
     // descriptions moved to per-row subtitles), otherwise grouped style
     // leaves an empty gap. Section 8 = version, section 4 = where the stream
     // buttons go with the channel bar hidden, section 1 = proxy mechanics.
-    BOOL hasFooter = (section == 8) || (section == 4) ||
+    BOOL hasFooter = self.vodPage || (section == 8) || (section == 4) ||
         (section == 1 && self.adblockEnabled && self.proxyEnabled && self.customProxyEnabled);
     return hasFooter ? UITableViewAutomaticDimension : CGFLOAT_MIN;
 }
@@ -1431,6 +1502,37 @@ static BOOL twab_hasDeferredMenus(void) {
 
 - (void)streamRewindSwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyStreamRewind];
+}
+
+- (void)unmuteVODsSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyUnmuteVODs];
+}
+
+- (void)subOnlyVODsSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeySubOnlyVODs];
+    if (sw.on) [self showSupportNoticeIfNeeded];
+}
+
+- (void)recoverVODsSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyRecoverVODs];
+    if (sw.on) [self showSupportNoticeIfNeeded];
+}
+
+// A one-time nudge when first turning on a feature that watches gated or removed
+// content: support the creator. Shown once, not on every toggle.
+- (void)showSupportNoticeIfNeeded {
+    if ([tweakDefaults boolForKey:@"TWVODSupportNoticeShown"]) return;
+    [tweakDefaults setBool:YES forKey:@"TWVODSupportNoticeShown"];
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:LOC(@"settings.vodsupport.title", @"Support the creator")
+                         message:LOC(@"settings.vodsupport.body",
+                                     @"Sub-only and recovered VODs let you watch streams a creator put "
+                                     @"behind a subscription or took down. If you enjoy their work, "
+                                     @"please support them — subscribe or leave a tip.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:LOC(@"settings.vodsupport.ok", @"Got it")
+                                          style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)blockTrackingSwitchChanged:(UISwitch *)sw {
@@ -1542,6 +1644,51 @@ static BOOL twab_hasDeferredMenus(void) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyHideAdFreeButton];
 }
 
+// Default Quality / On Cellular: menu rows like Launch Screen.
+- (UITableViewCell *)qualityMenuCellForCellular:(BOOL)cellular {
+    NSString *identifier = cellular ? @"QualityCellularCell" : @"QualityCell";
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    [self twab_styleCell:cell
+                   title:cellular ? LOC(@"settings.quality.cellular.title", @"Quality on Cellular")
+                                  : LOC(@"settings.quality.title", @"Default Quality")
+                subtitle:cellular ? LOC(@"settings.quality.cellular.desc", @"Used when you open a stream without Wi-Fi.")
+                                  : LOC(@"settings.quality.desc", @"The quality streams open in, or the next one down if a stream doesn't have it.")
+                   color:nil titleColor:nil];
+    NSString *key = cellular ? TWABKeyDefaultQualityCellular : TWABKeyDefaultQuality;
+    NSInteger current = [tweakDefaults integerForKey:key];
+    if (![twab_qualityOptions(cellular) containsObject:@(current)]) current = 0;
+    id menu = nil;
+    if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        NSMutableArray *general = [NSMutableArray array], *fixed = [NSMutableArray array];
+        __weak typeof(self) weakSelf = self;
+        for (NSNumber *option in twab_qualityOptions(cellular)) {
+            NSInteger value = option.integerValue;
+            UIAction *a = [UIAction actionWithTitle:twab_qualityTitle(value, cellular) image:nil identifier:nil
+                                            handler:^(__kindof UIAction *_) {
+                [tweakDefaults setInteger:value forKey:key];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                                      withRowAnimation:UITableViewRowAnimationNone];
+                });
+            }];
+            a.state = value == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [(value <= TWABQualityTwitchOnCellular ? general : fixed) addObject:a];
+        }
+        menu = [UIMenu menuWithTitle:@"" children:@[
+            [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:general],
+            [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:fixed]]];
+#pragma clang diagnostic pop
+    }
+    [self twab_setMenu:menu value:twab_qualityTitle(current, cellular) onCell:cell];
+    return cell;
+}
+
 static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
 
 // Emote Size / Chat Text Size: a menu row like Launch Screen.
@@ -1628,7 +1775,9 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyChatTextScale,
               TWABKeyPreferredProxy,
               TWABKeyBlockTracking,
-              TWABKeyStreamRewind ];
+              TWABKeyStreamRewind,
+              TWABKeyDefaultQuality, TWABKeyDefaultQualityCellular,
+              TWABKeySubOnlyVODs, TWABKeyUnmuteVODs, TWABKeyRecoverVODs ];
 }
 
 - (void)openKofi {
