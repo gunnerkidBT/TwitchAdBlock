@@ -67,11 +67,20 @@ BOOL twab_isTrackingHost(NSString *host) {
   return NO;
 }
 
+// ddacn6pr5v0tl.cloudfront.net serves the Open Measurement scripts (/mobile-dev/)
+// and also stores VODs, in folders named <20 hex>_<login>_<stream id>_<time>.
+static BOOL twab_isVodStorageURL(NSURL *url) {
+  if (![url.host isEqualToString:@"ddacn6pr5v0tl.cloudfront.net"]) return NO;
+  return [url.path rangeOfString:@"^/[0-9a-f]{20}_[^/]+_[0-9]+_[0-9]+/"
+                         options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
 // The request rewritten so it fails at once (unsupported scheme), or nil when
 // it isn't a tracking request or Block Tracking is off. Callers expect a task
 // back, so tracking requests are failed rather than refused with nil.
 NSURL *twab_trackingBlockedURL(NSURL *url) {
-  if (!url.host || ![tweakDefaults boolForKey:TWABKeyBlockTracking] || !twab_isTrackingHost(url.host))
+  if (!url.host || ![tweakDefaults boolForKey:TWABKeyBlockTracking] || !twab_isTrackingHost(url.host) ||
+      twab_isVodStorageURL(url))
     return nil;
   // One summary line a minute (per host counts), so a retry loop would show.
   static NSCountedSet *counts;

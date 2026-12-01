@@ -1,3 +1,4 @@
+#import "JSONDig.h"
 #import "NSData+TwitchAdBlock.h"
 #import "SettingsKeys.h"
 #import <os/log.h>
@@ -327,7 +328,7 @@ static void twab_nullifyCommunityHighlight(NSMutableDictionary *data, NSString *
 // extensions.operationName; fall back to the matching request op (batched
 // requests and responses are index-aligned).
 static NSString *twab_responseOperationName(NSDictionary *op, NSURLRequest *request, NSUInteger index) {
-    NSString *name = op[@"extensions"][@"operationName"];
+    NSString *name = twab_dig(op, @[@"extensions", @"operationName"]);
     if ([name isKindOfClass:NSString.class]) return name;
     if (!request.HTTPBody) return nil;
     id req = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil];
@@ -368,7 +369,7 @@ static void twab_applyPlatformSpoof(NSMutableDictionary *op) {
         if ([params isKindOfClass:NSMutableDictionary.class] && params[@"platform"])
             params[@"platform"] = spoof;
     } else if (isClip) {
-        NSMutableDictionary *tokenParams = op[@"variables"][@"tokenParams"];
+        NSMutableDictionary *tokenParams = twab_dig(op, @[@"variables", @"tokenParams"]);
         if ([tokenParams isKindOfClass:NSMutableDictionary.class] && tokenParams[@"platform"])
             tokenParams[@"platform"] = spoof;
     }

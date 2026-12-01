@@ -5,6 +5,24 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.29 — November 30, 2026
+
+**Unlisted broadcasts are labeled.** With Recover VODs on, the unlisted and
+deleted past broadcasts it finds start with "[Unlisted]" in the list and the
+player, and the player now shows their own title instead of another video's.
+Their chat replay stays empty, because Twitch doesn't provide it for them.
+
+**Fixed a crash when opening an unlisted or deleted past broadcast.** With
+3rd-Party Emotes on, the app could close when its chat replay loaded.
+
+**Fixed some past broadcasts being blocked by Block Tracking.** One of the
+servers Twitch keeps past broadcasts on is also used for ad tracking, so with
+Block Tracking on, videos stored there could be blocked too, including ones
+Recover VODs was looking for. The videos now get through and the tracking is
+still blocked.
+
+---
+
 ## v0.1.28 — November 30, 2026
 
 **7TV, BTTV and FFZ emotes in VOD chat replay.** The chat that plays alongside

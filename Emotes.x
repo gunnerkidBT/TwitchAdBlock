@@ -32,6 +32,7 @@
 //   • Sending works by typing the emote's name (it's plain chat text). The
 //     picker button in EmotePicker.x inserts names for you.
 
+#import "JSONDig.h"
 #import "TWABProxyAuthDelegate.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -2030,10 +2031,10 @@ static NSString *twab_replayVideoId(NSURLRequest *request) {
         for (NSString *k in @[@"videoID", @"videoId", @"id"]) {
             id v = vars[k];
             if ([v isKindOfClass:NSNumber.class]) v = [v stringValue];
-            if ([v isKindOfClass:NSString.class] && [v length]) { twab_replayLastVideoId = v; return v; }
+            if ([v isKindOfClass:NSString.class] && [v length]) { @synchronized (twab_replayOwners()) { twab_replayLastVideoId = v; } return v; }
         }
     }
-    return twab_replayLastVideoId;
+    @synchronized (twab_replayOwners()) { return twab_replayLastVideoId; }
 }
 
 // A comment node's fragment list and its key: native "message.messageFragments",
@@ -2065,8 +2066,8 @@ static NSString *twab_replayOwnerId(NSURLRequest *original, NSString *videoId) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [[twab_emoteAPISession() dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-        id o = [j isKindOfClass:NSDictionary.class] ? j[@"data"][@"video"][@"owner"][@"id"] : nil;
-        if ([o isKindOfClass:NSString.class]) owner = o;
+        // A deleted or unlisted VOD answers "video": null.
+        owner = twab_digString(j, @[@"data", @"video", @"owner", @"id"]);
         dispatch_semaphore_signal(done);
     }] resume];
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * NSEC_PER_SEC));

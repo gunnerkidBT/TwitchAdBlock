@@ -1,3 +1,4 @@
+#import "JSONDig.h"
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <os/log.h>
@@ -167,24 +168,24 @@ static NSArray *twab_recoveryParse(NSData *data, NSString *login) {
         long long epoch = twab_recoveryEpoch(m[@"StartTime"]);
         if (!streamID.length || epoch <= 0) continue;
         id dur = [m[@"HlsDurationSeconds"] isKindOfClass:NSDictionary.class] ? m[@"HlsDurationSeconds"] : nil;
-        BOOL valid = [dur[@"Valid"] boolValue];
+        BOOL valid = twab_digNumber(dur, @[@"Valid"]) != 0;
         if (!valid) continue;  // still live; no finished VOD yet
         NSString *who = [m[@"StreamerLoginAtStart"] isKindOfClass:NSString.class] ? m[@"StreamerLoginAtStart"] : login;
         id pub = [m[@"Public"] isKindOfClass:NSDictionary.class] ? m[@"Public"] : nil;
         id bf = [m[@"BytesFound"] isKindOfClass:NSDictionary.class] ? m[@"BytesFound"] : nil;
         [out addObject:@{ @"id": streamID, @"epoch": @(epoch), @"login": who ?: login,
-                          @"title": m[@"TitleAtStart"] ?: @"Unlisted VOD",
-                          @"game": m[@"GameNameAtStart"] ?: @"",
-                          @"views": @([m[@"MaxViews"] integerValue]),
+                          @"title": twab_digString(m, @[@"TitleAtStart"]) ?: @"",
+                          @"game": twab_digString(m, @[@"GameNameAtStart"]) ?: @"",
+                          @"views": @((NSInteger)twab_digNumber(m, @[@"MaxViews"])),
                           // Public false = hidden (unlisted/deleted); that's what we surface.
-                          @"public": @([pub[@"Bool"] boolValue]),
-                          @"bytes": @(!bf || [bf[@"Bool"] boolValue]),
-                          @"duration": @([dur[@"Float64"] doubleValue]) }];
+                          @"public": @(twab_digNumber(pub, @[@"Bool"]) != 0),
+                          @"bytes": @(!bf || twab_digNumber(bf, @[@"Bool"]) != 0),
+                          @"duration": @(twab_digNumber(dur, @[@"Float64"])) }];
         @synchronized (twab_recoveryLock()) {
             twab_recoveryMeta()[streamID] = @{ @"login": who ?: login, @"epoch": @(epoch),
-                                               @"duration": @([dur[@"Float64"] doubleValue]),
-                                               @"views": @([m[@"MaxViews"] integerValue]),
-                                               @"title": m[@"TitleAtStart"] ?: @"Unlisted VOD" };
+                                               @"duration": @(twab_digNumber(dur, @[@"Float64"])),
+                                               @"views": @((NSInteger)twab_digNumber(m, @[@"MaxViews"])),
+                                               @"title": twab_digString(m, @[@"TitleAtStart"]) ?: @"" };
         }
     }
     return out;
@@ -254,6 +255,11 @@ static NSString *twab_recoveryISO(long long epoch) {
     static NSISO8601DateFormatter *f; static dispatch_once_t o; dispatch_once(&o, ^{ f = [NSISO8601DateFormatter new]; });
     return [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:epoch]];
 }
+// Marks a hidden broadcast in the list and the player. The index can't tell
+// unlisted from deleted, so both get the same label.
+static NSString *twab_recoveryLabel(NSString *title) {
+    return [@"[Unlisted] " stringByAppendingString:title.length ? title : @"VOD"];
+}
 // The videos edges array to add to, plus the channel login from a row's owner.
 // GQL responses here are batched, so the root may be an array of operations.
 static NSMutableArray *twab_recoveryEdges(id root, NSString **loginOut) {
@@ -268,8 +274,7 @@ static NSMutableArray *twab_recoveryEdges(id root, NSString **loginOut) {
                 NSDictionary *c = [u[conn] isKindOfClass:NSDictionary.class] ? u[conn] : nil;
                 id edges = c[@"edges"];
                 if (![edges isKindOfClass:NSMutableArray.class] || ![edges count]) continue;
-                id node = [edges[0] isKindOfClass:NSDictionary.class] ? edges[0][@"node"] : nil;
-                NSString *login = [node[@"owner"][@"login"] isKindOfClass:NSString.class] ? node[@"owner"][@"login"] : nil;
+                NSString *login = twab_digString(edges[0], @[@"node", @"owner", @"login"]);
                 if (login.length) { if (loginOut) *loginOut = login.lowercaseString; return edges; }
             }
         }
@@ -304,14 +309,14 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
         done(data); return;
     }
     id template = edges[0];
-    NSString *templateThumb = [template[@"node"][@"previewThumbnailURL"] isKindOfClass:NSString.class] ? template[@"node"][@"previewThumbnailURL"] : nil;
+    NSString *templateThumb = twab_digString(template, @[@"node", @"previewThumbnailURL"]);
     // Remember a real video id for this channel, to seed playback templates.
-    NSString *realVid = [edges[0][@"node"][@"id"] isKindOfClass:NSString.class] ? edges[0][@"node"][@"id"] : nil;
+    NSString *realVid = twab_digString(template, @[@"node", @"id"]);
     twab_recoveryNoteRealVideo(login, realVid);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSArray *list = twab_recoveryForChannel(login);
         NSMutableSet *have = [NSMutableSet set];
-        for (id e in edges) { id bid = [e isKindOfClass:NSDictionary.class] ? e[@"node"][@"broadcastIdentifier"][@"id"] : nil; if (bid) [have addObject:bid]; }
+        for (id e in edges) { id bid = twab_dig(e, @[@"node", @"broadcastIdentifier", @"id"]); if (bid) [have addObject:bid]; }
         NSMutableArray *add = [NSMutableArray array];
         for (NSDictionary *v in list) {
             if ([v[@"public"] boolValue] || ![v[@"bytes"] boolValue]) continue;  // only hidden + still on CDN
@@ -321,7 +326,7 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
             NSMutableDictionary *node = [edge[@"node"] isKindOfClass:NSMutableDictionary.class] ? edge[@"node"] : nil;
             if (!node) continue;
             node[@"id"] = sid;
-            node[@"videoTitle"] = v[@"title"];
+            node[@"videoTitle"] = twab_recoveryLabel(v[@"title"]);
             node[@"lengthSeconds"] = @((long long)[v[@"duration"] doubleValue]);
             node[@"videoViewCount"] = v[@"views"];
             node[@"publishedAt"] = twab_recoveryISO([v[@"epoch"] longLongValue]) ?: node[@"publishedAt"];
@@ -337,6 +342,7 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
         if (add.count && templateThumb.length) {
             dispatch_group_t tg = dispatch_group_create();
             dispatch_semaphore_t gate = dispatch_semaphore_create(4);
+            NSMutableDictionary *thumbs = [NSMutableDictionary dictionary];  // sid -> url
             NSUInteger cap = 0;
             for (NSMutableDictionary *edge in add) {
                 if (cap++ >= 20) break;
@@ -345,12 +351,20 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
                 dispatch_group_enter(tg);
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     NSString *thumb = twab_recoveryThumb(templateThumb, twab_recoveryCdnBase(sid));
-                    if (thumb) @synchronized (edge) { edge[@"node"][@"previewThumbnailURL"] = thumb; }
+                    if (thumb) @synchronized (thumbs) { thumbs[sid] = thumb; }
                     dispatch_semaphore_signal(gate);
                     dispatch_group_leave(tg);
                 });
             }
             dispatch_group_wait(tg, dispatch_time(DISPATCH_TIME_NOW, (int64_t)7 * NSEC_PER_SEC));
+            // A slow lookup can outlive that wait; applying the results here keeps
+            // it from changing the tree while it's being written out below.
+            NSDictionary *ready;
+            @synchronized (thumbs) { ready = [thumbs copy]; }
+            for (NSMutableDictionary *edge in add) {
+                NSString *thumb = ready[edge[@"node"][@"id"]];
+                if (thumb) edge[@"node"][@"previewThumbnailURL"] = thumb;
+            }
         }
         NSUInteger added = add.count;
         if (added) { [add addObjectsFromArray:edges]; [edges setArray:add]; }
@@ -426,9 +440,9 @@ static void twab_recoveryCacheVideoTemplate(NSData *data) {
     id root = [NSJSONSerialization JSONObjectWithData:data ?: [NSData data] options:0 error:nil];
     NSArray *ops = [root isKindOfClass:NSArray.class] ? root : ([root isKindOfClass:NSDictionary.class] ? @[root] : nil);
     for (id op in ops) {
-        id video = [op isKindOfClass:NSDictionary.class] ? op[@"data"][@"video"] : nil;
+        id video = twab_dig(op, @[@"data", @"video"]);
         if ([video isKindOfClass:NSDictionary.class]) {
-            NSString *owner = [video[@"owner"][@"name"] isKindOfClass:NSString.class] ? [video[@"owner"][@"name"] lowercaseString] : nil;
+            NSString *owner = twab_digString(video, @[@"owner", @"name"]).lowercaseString;
             if (owner) @synchronized (twab_recoveryLock()) { twab_recoveryTemplates()[owner] = video; }
             twab_recoveryLearnMuteShape(video);
         }
@@ -575,6 +589,7 @@ static NSData *twab_recoverySynthVideo(NSData *data, NSString *sid, NSDictionary
         NSMutableDictionary *v = twab_recoveryDeepMutable(tmpl);
         NSString *iso = twab_recoveryISO([meta[@"epoch"] longLongValue]);
         v[@"id"] = sid;
+        if (v[@"title"]) v[@"title"] = twab_recoveryLabel(meta[@"title"]);
         v[@"lengthSeconds"] = @((long long)[meta[@"duration"] doubleValue]);
         if (v[@"viewCount"]) v[@"viewCount"] = meta[@"views"];
         if (v[@"recordedAt"] && iso) v[@"recordedAt"] = iso;

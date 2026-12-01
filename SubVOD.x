@@ -1,3 +1,4 @@
+#import "JSONDig.h"
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 #import <stdatomic.h>
@@ -183,7 +184,7 @@ static BOOL twab_vodMetadata(NSString *vodId, NSString **cdnBase, NSString **bro
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)8 * NSEC_PER_SEC));
 
     id j = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
-    id video = [j isKindOfClass:NSDictionary.class] ? j[@"data"][@"video"] : nil;
+    id video = twab_dig(j, @[@"data", @"video"]);
     if (![video isKindOfClass:NSDictionary.class]) return NO;  // deleted / expired / wrong id
     NSString *seek = video[@"seekPreviewsURL"];
     if (![seek isKindOfClass:NSString.class] || !seek.length) return NO;  // no CDN path (e.g. still processing)
