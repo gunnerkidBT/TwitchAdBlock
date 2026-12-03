@@ -21,6 +21,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "32.3",
+          "buildVersion": "263300305312515499",
+          "date": "2026-12-03T17:04:08Z",
+          "localizedDescription": "TwitchMods 0.1.30 for Twitch 32.3\n\n**Updated for Twitch 32.3.**\n\n**Open Twitch links in TwitchMods.** A Safari extension now comes with the app: tapping a twitch.tv channel, video or clip link in Safari opens it in TwitchMods. If you tap Cancel, an Open banner stays at the top of the page, in place of Safari's \"download Twitch\" banner. Turn it on in Settings → Apps → Safari → Extensions → Open in TwitchMods, and allow it on twitch.tv. Add ?web=1 to a link to stay in Safari. Not in the no-plugins IPA or the jailbreak packages.\n\n**Bigger, sharper emotes on the info card.** Tapping a 7TV, BTTV or FFZ emote now shows it at full quality, and wide ones use the free space next to the name instead of shrinking into a square.\n\n**Fixed the info card for Twitch's global emotes.** Tapping ones like <3 could say \"Error loading emote data\", because of an error on Twitch's side. Twitch fixed this in 32.3; this covers older versions.\n\n**Launch Screen no longer pulls you back.** Switching tabs in the first few seconds after opening the app could jump you back to your launch tab.\n\n**Unlisted VODs show up more reliably, in the right order.** Recover VODs could miss them if the list loaded before they were found, put them all at the top instead of by date, and didn't work on the older profile page some people still have.\n\n**Notification bell shows Off when it's off.** On a channel's profile, choosing Off in the bell menu turned notifications off but kept showing the previous choice, so it looked like it didn't work.\n\n**Fixed profiles not loading.** With ad blocking on, opening some channels' profiles could show just a Retry button, when the channel had a discount on subscriptions. The same problem could affect subscription, gifting and Bits screens and the user card in chat.",
+          "downloadURL": "https://github.com/gunnerkidBT/TwitchAdBlock/releases/download/v32.3-0.1.30/tv.twitch-32.3-TwitchAdBlock-0.1.30.ipa",
+          "size": 198525933,
+          "minOSVersion": "16.4"
+        },
+        {
           "version": "32.2",
           "buildVersion": "263241857361451196",
           "date": "2026-12-01T01:19:32Z",
@@ -216,11 +225,11 @@
           "NSUserTrackingUsageDescription": "Your iOS advertising ID and device data will be used to support creators and provide a personal ad experience."
         }
       },
-      "version": "32.2",
-      "downloadURL": "https://github.com/gunnerkidBT/TwitchAdBlock/releases/download/v32.2-0.1.29/tv.twitch-32.2-TwitchAdBlock-0.1.29.ipa",
-      "size": 196746843,
-      "versionDate": "2026-12-01T01:19:32Z",
-      "versionDescription": "TwitchMods 0.1.29 for Twitch 32.2\n\n**Unlisted broadcasts are labeled.** With Recover VODs on, the unlisted and deleted past broadcasts it finds start with \"[Unlisted]\" in the list and the player, and the player now shows their own title instead of another video's. Their chat replay stays empty, because Twitch doesn't provide it for them.\n\n**Fixed a crash when opening an unlisted or deleted past broadcast.** With 3rd-Party Emotes on, the app could close when its chat replay loaded.\n\n**Fixed some past broadcasts being blocked by Block Tracking.** One of the servers Twitch keeps past broadcasts on is also used for ad tracking, so with Block Tracking on, videos stored there could be blocked too, including ones Recover VODs was looking for. The videos now get through and the tracking is still blocked."
+      "version": "32.3",
+      "downloadURL": "https://github.com/gunnerkidBT/TwitchAdBlock/releases/download/v32.3-0.1.30/tv.twitch-32.3-TwitchAdBlock-0.1.30.ipa",
+      "size": 198525933,
+      "versionDate": "2026-12-03T17:04:08Z",
+      "versionDescription": "TwitchMods 0.1.30 for Twitch 32.3\n\n**Updated for Twitch 32.3.**\n\n**Open Twitch links in TwitchMods.** A Safari extension now comes with the app: tapping a twitch.tv channel, video or clip link in Safari opens it in TwitchMods. If you tap Cancel, an Open banner stays at the top of the page, in place of Safari's \"download Twitch\" banner. Turn it on in Settings → Apps → Safari → Extensions → Open in TwitchMods, and allow it on twitch.tv. Add ?web=1 to a link to stay in Safari. Not in the no-plugins IPA or the jailbreak packages.\n\n**Bigger, sharper emotes on the info card.** Tapping a 7TV, BTTV or FFZ emote now shows it at full quality, and wide ones use the free space next to the name instead of shrinking into a square.\n\n**Fixed the info card for Twitch's global emotes.** Tapping ones like <3 could say \"Error loading emote data\", because of an error on Twitch's side. Twitch fixed this in 32.3; this covers older versions.\n\n**Launch Screen no longer pulls you back.** Switching tabs in the first few seconds after opening the app could jump you back to your launch tab.\n\n**Unlisted VODs show up more reliably, in the right order.** Recover VODs could miss them if the list loaded before they were found, put them all at the top instead of by date, and didn't work on the older profile page some people still have.\n\n**Notification bell shows Off when it's off.** On a channel's profile, choosing Off in the bell menu turned notifications off but kept showing the previous choice, so it looked like it didn't work.\n\n**Fixed profiles not loading.** With ad blocking on, opening some channels' profiles could show just a Retry button, when the channel had a discount on subscriptions. The same problem could affect subscription, gifting and Bits screens and the user card in chat."
     }
   ],
   "news": []
