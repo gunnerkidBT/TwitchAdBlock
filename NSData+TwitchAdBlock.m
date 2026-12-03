@@ -88,6 +88,10 @@ static BOOL twab_isSuspectTypename(NSString *typename) {
            [typename containsString:@"Recommendation"];
 }
 
+// fieldSet applies to the top level only (`data.offerPromotion`). The same types
+// are ordinary data deeper down: a sub offer's `promotion` is an OfferPromotion
+// and its `promoDisplay` a PromotionDisplay. Native Apollo fails the whole
+// response when a requested key is missing, which broke profiles (issue #28).
 static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
                              NSString *opName, BOOL *dirty) {
     if ([obj isKindOfClass:NSMutableDictionary.class]) {
@@ -110,7 +114,7 @@ static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
                     continue;  // skip recursion into a doomed subtree
                 }
             }
-            twab_processTree(val, arraySet, fieldSet, opName, dirty);
+            twab_processTree(val, arraySet, nil, opName, dirty);
         }
         if (toRemove.count > 0) {
             *dirty = YES;
@@ -149,7 +153,7 @@ static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
                 [toRemove addIndex:i];
                 continue;
             }
-            twab_processTree(val, arraySet, fieldSet, opName, dirty);
+            twab_processTree(val, arraySet, nil, opName, dirty);
         }
         if (toRemove) {
             *dirty = YES;
@@ -485,6 +489,32 @@ BOOL twab_isTurboStatusOperation(NSString *opName) {
            [opName isEqualToString:@"MwebDiscoveryFeedPreloadQuery"];
 }
 
+// WORKAROUND, Twitch 32.2/32.3 bell menu (re-check on every Twitch version; see
+// check_ipa.py): choosing Off only sets disableNotifications, leaving
+// followsSettingState on the old mode, and the menu shows that mode, so Off never
+// looks chosen. While notifications are off the mode doesn't apply, so it's shown
+// as NEVER (Off). Remove when Twitch's Off sends NEVER itself: then the log line
+// below stops appearing.
+BOOL twab_isBellOperation(NSString *opName) {
+    return [opName isEqualToString:@"ChannelProfileShell"] || [opName isEqualToString:@"FollowUser"];
+}
+
+static void twab_fixBellState(id node, NSUInteger depth, BOOL *dirty) {
+    if (!node || depth > 30) return;
+    if ([node isKindOfClass:NSMutableDictionary.class]) {
+        NSMutableDictionary *d = node;
+        id state = d[@"followsSettingState"];
+        if ([state isKindOfClass:NSString.class] && ![state isEqual:@"NEVER"] && [d[@"isEnabled"] isEqual:@NO]) {
+            d[@"followsSettingState"] = @"NEVER";
+            *dirty = YES;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Bell] notifications off but mode %{public}@: showing Off", state);
+        }
+        for (id v in d.allValues) twab_fixBellState(v, depth + 1, dirty);
+    } else if ([node isKindOfClass:NSArray.class]) {
+        for (id v in (NSArray *)node) twab_fixBellState(v, depth + 1, dirty);
+    }
+}
+
 // Hide "Go Ad-Free": marks every turboStatus in a response as active Turbo.
 static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
     if (!node || depth > 30) return;
@@ -530,9 +560,18 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
     BOOL hideStories = [tweakDefaults boolForKey:TWABKeyHideStories];
     BOOL hideAdFree = [tweakDefaults boolForKey:TWABKeyHideAdFreeButton];
     BOOL hideHighlights = [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights];
-    if (!adBlock && !hideStories && !hideAdFree && !hideHighlights) return self;
     BOOL dirty = NO;
     NSArray *ops = [json isKindOfClass:NSMutableArray.class] ? json : @[json];
+    for (NSUInteger i = 0; i < ops.count; i++) {
+        NSMutableDictionary *op = ops[i];
+        if ([op isKindOfClass:NSMutableDictionary.class] && twab_isBellOperation(twab_responseOperationName(op, request, i)))
+            twab_fixBellState(op[@"data"], 0, &dirty);
+    }
+    if (!adBlock && !hideStories && !hideAdFree && !hideHighlights) {
+        if (!dirty) return self;
+        NSData *out = [NSJSONSerialization dataWithJSONObject:json options:0 error:&error];
+        return (out && !error) ? out : self;
+    }
     for (NSUInteger i = 0; i < ops.count; i++) {
         NSMutableDictionary *op = ops[i];
         if (![op isKindOfClass:NSMutableDictionary.class]) continue;

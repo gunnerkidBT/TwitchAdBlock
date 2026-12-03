@@ -750,6 +750,11 @@ extern void twab_recoveryVideoByIdentifier(NSData *data, NSURLRequest *request, 
 extern void twab_recoveryVodToken(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
 extern void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
 // EmoteCard.m
+extern BOOL twab_isEmoteCardRequest(NSURLRequest *request);
+extern NSData *twab_emoteCardRepair(NSData *data, NSURLRequest *request);
+extern BOOL twab_isRawEmoteRequest(NSURLRequest *request);
+extern void twab_emoteCardImageUpdate(UIView *view);
+extern void twab_emoteCardImageReset(UIView *view);
 extern BOOL twab_emoteCardIsOurs(NSURLRequest *request);
 extern void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData *filled));
 extern NSAttributedString *twab_emoteCardLabelText(NSAttributedString *text);
@@ -1025,6 +1030,8 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
   if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
       [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
       (twab_requestNamesOperation(task.originalRequest, @"ChannelProfileVideos") ||
+       twab_requestNamesOperation(task.originalRequest, @"ProfileVideos") ||
+       twab_requestNamesOperation(task.originalRequest, @"UserVideos") ||
        twab_requestNamesOperation(task.originalRequest, @"VideosListVideos"))) {
     twab_recoveryInjectVideos([buf copy], task.originalRequest, ^(NSData *out) {
       void (^finish)(void) = ^{ twab_deliverEmote(delegate, session, task, out); complete(); };
@@ -1051,6 +1058,8 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
     NSData *edited = [buf twab_dataHidingLeaderboardsForRequest:task.originalRequest];
     if (twab_requestNamesOperation(task.originalRequest, @"ChatEmoteSets"))
       edited = twab_injectChatEmoteSets(edited, task.originalRequest);
+    if (!task.error && twab_isEmoteCardRequest(task.originalRequest))
+      edited = twab_emoteCardRepair(edited, task.originalRequest);
     edited = twab_rewriteWatchLimitBytes(edited, task.currentRequest, NSStringFromClass([delegate class]));
     edited = [edited twab_responseDataForRequest:task.currentRequest];
     twab_deliverEmote(delegate, session, task, edited);
@@ -1099,7 +1108,9 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   if ([tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
       !objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
       (twab_requestNamesOperation(dataTask.originalRequest, @"VideoByIdentifier") ||
-       twab_requestNamesOperation(dataTask.originalRequest, @"VodAccessToken")) &&
+       twab_requestNamesOperation(dataTask.originalRequest, @"VodAccessToken") ||
+       twab_requestNamesOperation(dataTask.originalRequest, @"ProfileVideos") ||  // native profile
+       twab_requestNamesOperation(dataTask.originalRequest, @"UserVideos")) &&
       [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
     objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return twab_bufferEmoteChunk(data, dataTask);
@@ -1146,7 +1157,11 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
         (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileVideos") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"VideosListVideos")))
       needHold = YES;  // Recover VODs: add the channel's hidden broadcasts
-    if (!needHold && twab_emoteCardIsOurs(dataTask.originalRequest)) needHold = YES;
+    if (!needHold && twab_isEmoteCardRequest(dataTask.originalRequest)) needHold = YES;
+    // Bell menu workaround (see twab_isBellOperation): edited whole.
+    if (!needHold && (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") ||
+                      twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser")))
+      needHold = YES;
     if (needHold) {
       objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
       return twab_bufferEmoteChunk(data, dataTask);
@@ -1158,7 +1173,9 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   if (![tweakDefaults boolForKey:TWABKeyAdBlockEnabled] &&
       ![tweakDefaults boolForKey:TWABKeyHideStories] &&
       ![tweakDefaults boolForKey:TWABKeyHideAdFreeButton] &&
-      ![tweakDefaults boolForKey:TWABKeyHideCommunityHighlights]) return data;
+      ![tweakDefaults boolForKey:TWABKeyHideCommunityHighlights] &&
+      !twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") &&
+      !twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser")) return data;
   return [data twab_responseDataForRequest:dataTask.currentRequest];
 }
 
@@ -1316,7 +1333,8 @@ typedef void (^twab_dataCompletion)(NSData *, NSURLResponse *, NSError *);
 static twab_dataCompletion twab_wrapWatchCompletion(NSURLRequest *request, twab_dataCompletion handler) {
   if (!handler) return handler;
   return ^(NSData *data, NSURLResponse *response, NSError *error) {
-    if (data && [tweakDefaults boolForKey:TWABKeyEmotesEnabled] && twab_isEmoteImageRequest(request)) {
+    if (data && [tweakDefaults boolForKey:TWABKeyEmotesEnabled] && twab_isEmoteImageRequest(request) &&
+        !twab_isRawEmoteRequest(request)) {
       // Wide 3rd-party emotes. Cached → now; otherwise pad off this queue
       // and call back on it, so padding never stalls other responses.
       NSData *cached = twab_cachedFitEmote(request.URL, data);
@@ -2303,28 +2321,34 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
 - (void)didMoveToWindow {
   %orig;
   twab_scaleEmoteIfNeeded((UIView *)self);
+  twab_emoteCardImageUpdate((UIView *)self);
 }
 - (void)updateLayoutMetrics:(const void *)layoutMetrics oldLayoutMetrics:(const void *)oldLayoutMetrics {
   twab_restoreWideEmote((UIView *)self);
   %orig;
   twab_scaleEmoteIfNeeded((UIView *)self);
+  twab_emoteCardImageUpdate((UIView *)self);
 }
 - (void)updateProps:(const void *)props oldProps:(const void *)oldProps {
   %orig;
   twab_scaleEmoteIfNeeded((UIView *)self);
+  twab_emoteCardImageUpdate((UIView *)self);
 }
 - (void)updateState:(const void *)state oldState:(const void *)oldState {
   %orig;
   twab_scaleEmoteIfNeeded((UIView *)self);
+  twab_emoteCardImageUpdate((UIView *)self);
 }
 - (void)layoutSubviews {
   %orig;
   twab_scaleEmoteIfNeeded((UIView *)self);
+  twab_emoteCardImageUpdate((UIView *)self);
 }
 - (void)prepareForRecycle {
   UIView *v = (UIView *)self;
   v.transform = CGAffineTransformIdentity;
   twab_restoreWideEmote(v);
+  twab_emoteCardImageReset(v);
   %orig;
 }
 %end
@@ -2567,6 +2591,57 @@ static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h) {
 - (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
 %end
 
+// ─── twitch.tv links from Safari ─────────────────────────────────────────────
+// A sideloaded copy can't receive twitch.tv universal links (they're tied to
+// Twitch's own signing), so the Safari extension rewrites
+// https://www.twitch.tv/<anything> to twitch://www.twitch.tv/<anything>. Here
+// that becomes the https link again and goes to the app as a universal link
+// would, so Twitch's own router opens channels, VODs, clips and the rest.
+static NSURL *twab_webURLFromAppLink(NSURL *url) {
+  if (![url.scheme.lowercaseString isEqualToString:@"twitch"]) return nil;
+  NSString *host = url.host.lowercaseString;
+  if (![host isEqualToString:@"twitch.tv"] && ![host hasSuffix:@".twitch.tv"]) return nil;
+  if ([host isEqualToString:@"m.twitch.tv"] || [host isEqualToString:@"twitch.tv"]) host = @"www.twitch.tv";
+  NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+  c.scheme = @"https";
+  c.host = host;
+  return c.URL;
+}
+
+static void twab_openWebLink(id delegate, UIScene *scene, NSURL *web) {
+  NSUserActivity *activity = [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
+  activity.webpageURL = web;
+  os_log(OS_LOG_DEFAULT, "[TWAB-Links] opening %{public}@", web.absoluteString);
+  if ([delegate respondsToSelector:@selector(scene:continueUserActivity:)])
+    [(id<UISceneDelegate>)delegate scene:scene continueUserActivity:activity];
+}
+
+%hook _TtC6Twitch13SceneDelegate
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+  NSMutableSet *rest = [NSMutableSet set];
+  for (UIOpenURLContext *ctx in contexts) {
+    NSURL *web = twab_webURLFromAppLink(ctx.URL);
+    if (web) twab_openWebLink(self, scene, web);
+    else [rest addObject:ctx];
+  }
+  if (rest.count) %orig(scene, rest);
+}
+// Cold start: the link arrives with the scene; hand it over once the app is up.
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+  %orig;
+  for (UIOpenURLContext *ctx in options.URLContexts) {
+    NSURL *web = twab_webURLFromAppLink(ctx.URL);
+    if (!web) continue;
+    __weak id weakSelf = self;
+    __weak UIScene *weakScene = scene;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      id strong = weakSelf;
+      if (strong && weakScene) twab_openWebLink(strong, weakScene, web);
+    });
+  }
+}
+%end
+
 // Block ads in following tab.
 // All init variants are listed; Logos silently skips selectors that don't exist.
 
@@ -2661,9 +2736,36 @@ static void twab_clearFollowingAds(id self) {
 // at 0.5s / 1.5s / 3s and re-apply if something else moved it — but stop for
 // good the moment the user taps a tab, so we never fight them.
 static BOOL twab_userPickedTab = NO;
+static BOOL twab_launchChecking = NO;  // between first appearance and the last re-check
 // Declutter → Hide "+" (Create): position the Create tab had before we removed
 // it (-1 = not removed). Saved launch-tab positions are the original ones.
 static NSInteger twab_removedTabIndex = -1;
+
+// Twitch 32.3 can draw "+" as a button of its own (createActionButton) instead
+// of a tab. nil when it doesn't, and always before 32.3.
+static UIView *twab_createActionButton(UITabBarController *tbc) {
+    Ivar iv = tbc ? class_getInstanceVariable(object_getClass(tbc), "createActionButton") : NULL;
+    id v = iv ? object_getIvar(tbc, iv) : nil;
+    return [v isKindOfClass:UIView.class] ? v : nil;
+}
+
+// Only undoes our own hiding, so Twitch's choice of when to show it stands.
+static void twab_applyCreateButton(UITabBarController *tbc) {
+    static char hidKey;
+    UIView *button = twab_createActionButton(tbc);
+    if (!button) return;
+    BOOL hid = objc_getAssociatedObject(button, &hidKey) != nil;
+    if ([tweakDefaults boolForKey:TWABKeyHideCreateTab]) {
+        if (!button.hidden) {
+            button.hidden = YES;
+            objc_setAssociatedObject(button, &hidKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!hid) os_log(OS_LOG_DEFAULT, "[TWAB-Declutter] hid the Create button");
+        }
+    } else if (hid) {
+        button.hidden = NO;
+        objc_setAssociatedObject(button, &hidKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
 
 static void twab_applyLaunchTab(UITabBarController *tbc, NSString *when) {
     if (twab_userPickedTab || ![tweakDefaults objectForKey:TWABKeyLaunchTab]) return;
@@ -2671,6 +2773,9 @@ static void twab_applyLaunchTab(UITabBarController *tbc, NSString *when) {
     if (twab_removedTabIndex >= 0) {
         if (idx == twab_removedTabIndex) return;  // the removed Create tab
         if (idx > twab_removedTabIndex) idx--;    // tabs after it shifted left
+    } else if (tbc.viewControllers.count == 4 && twab_createActionButton(tbc)) {
+        if (idx == 2) return;                     // "+" is a button here, not tab 2
+        if (idx > 2) idx--;
     }
     NSUInteger count = tbc.viewControllers.count;
     if (idx < 0 || idx >= (NSInteger)count) {
@@ -2694,6 +2799,7 @@ static UIViewController *twab_removedCreateVC;  // kept so the tab can come back
 static void twab_applyCreateTabNow(void) {
   UITabBarController *tbc = twab_tabBarController;
   if (!tbc) return;
+  twab_applyCreateButton(tbc);
   NSArray<UIViewController *> *vcs = tbc.viewControllers;
   if ([tweakDefaults boolForKey:TWABKeyHideCreateTab]) {
     Class createCls = objc_getClass("_TtC6Twitch16CreateTabBarItem");
@@ -2729,9 +2835,10 @@ void twab_applySettingsLive(void) {
         UITabBarController *tbc = (UITabBarController *)self;
         NSMutableArray *names = [NSMutableArray array];
         for (UIViewController *vc in tbc.viewControllers) [names addObject:NSStringFromClass(vc.class)];
-        os_log(OS_LOG_DEFAULT, "[TWAB-Launch] tab bar appeared: %lu tabs [%{public}@], selected %lu",
+        os_log(OS_LOG_DEFAULT, "[TWAB-Launch] tab bar appeared: %lu tabs [%{public}@], selected %lu, Create button %{public}s",
                (unsigned long)names.count, [names componentsJoinedByString:@", "],
-               (unsigned long)tbc.selectedIndex);
+               (unsigned long)tbc.selectedIndex, twab_createActionButton(tbc) ? "separate" : "none");
+        twab_launchChecking = YES;
         twab_applyLaunchTab(tbc, @"appear");
         __weak UITabBarController *weakTbc = tbc;
         for (NSNumber *ms in @[@500, @1500, @3000]) {
@@ -2739,9 +2846,14 @@ void twab_applySettingsLive(void) {
                            dispatch_get_main_queue(), ^{
                 UITabBarController *strong = weakTbc;
                 if (strong) twab_applyLaunchTab(strong, [NSString stringWithFormat:@"+%@ms", ms]);
+                if (ms.intValue == 3000) twab_launchChecking = NO;
             });
         }
     });
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    twab_applyCreateButton((UITabBarController *)self);
 }
 // Declutter: drop the "+" (Create) tab — the view controller whose tab item is
 // Twitch's CreateTabBarItem — whenever Twitch sets the tabs.
@@ -2769,9 +2881,33 @@ void twab_applySettingsLive(void) {
     }
     %orig(vcs, animated);
 }
-// A real tab tap — from here on the user is in charge.
+// A real tab tap — from here on the user is in charge. Not every tab bar calls
+// this (it was missed on 32.3), so the touch itself is watched for below too.
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
     twab_userPickedTab = YES;
+    %orig;
+}
+%end
+
+// While the launch tab is still being re-checked: a touch on the tab bar, or
+// where one would be, means the user is choosing.
+%hook UIWindow
+- (void)sendEvent:(UIEvent *)event {
+    if (twab_launchChecking && !twab_userPickedTab && event.type == UIEventTypeTouches) {
+        UITabBarController *tbc = twab_tabBarController;
+        UIWindow *window = (UIWindow *)self;
+        if (tbc.view.window == window) {
+            UITabBar *bar = tbc.tabBar;
+            CGRect area = CGRectInset([bar convertRect:bar.bounds toView:window], 0, -24);
+            for (UITouch *t in event.allTouches) {
+                if (t.phase != UITouchPhaseBegan) continue;
+                if (![t.view isDescendantOfView:bar] && !CGRectContainsPoint(area, [t locationInView:window])) continue;
+                twab_userPickedTab = YES;
+                os_log(OS_LOG_DEFAULT, "[TWAB-Launch] tab bar touched, leaving the tab alone");
+                break;
+            }
+        }
+    }
     %orig;
 }
 %end

@@ -66,6 +66,9 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
   double-tap to skip, and jump back to live, without leaving for the Videos tab.
   Works on channels that save past broadcasts. An unreleased Twitch feature, so it's
   experimental and off by default.
+- **Open Twitch links in TwitchMods** — a Safari extension that comes with the
+  app opens twitch.tv links in TwitchMods. Turn it on in Settings → Apps →
+  Safari → Extensions and allow it on twitch.tv (not in the no-plugins IPA).
 - **Default Quality** — streams open in the quality you pick (with a separate
   one for cellular), dropping to the next one down if a stream doesn't have it.
 - **Past broadcasts (experimental, off by default)** — **Unmute VODs** brings

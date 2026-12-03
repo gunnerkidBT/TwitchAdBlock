@@ -13,6 +13,10 @@
 extern NSUserDefaults *tweakDefaults;
 extern NSDictionary *twab_emoteEntry(NSString *fakeId);  // Emotes.x
 
+extern void twab_emoteCardImageRefreshSoon(void);       // EmoteCardImage.m
+extern void twab_emoteCardPrefetch(NSString *fakeId, NSDictionary *entry, void (^done)(void));
+
+static NSString *twab_cardId;     // our emote on the card open now; nil = a Twitch emote
 static NSString *twab_cardLabel;  // for the card open now; nil = a Twitch emote
 static NSObject *twab_cardLock(void) {
     static NSObject *lock;
@@ -37,6 +41,10 @@ static NSString *twab_labelFor(NSDictionary *entry, NSString *credit) {
 
 static NSString *twab_creditKey(NSDictionary *entry) {
     return [NSString stringWithFormat:@"%@/%@/%@", entry[@"provider"], entry[@"id"], entry[@"word"]];
+}
+
+NSString *twab_emoteCardCurrentId(void) {
+    @synchronized (twab_cardLock()) { return twab_cardId; }
 }
 
 // The emote id an EmoteCard request asks for, and where it is in a batch.
@@ -67,6 +75,41 @@ BOOL twab_emoteCardIsOurs(NSURLRequest *request) {
     return eid && twab_emoteEntry(eid);
 }
 
+BOOL twab_isEmoteCardRequest(NSURLRequest *request) {
+    return [tweakDefaults boolForKey:TWABKeyEmotesEnabled] && twab_cardEmoteId(request, NULL, NULL) != nil;
+}
+
+// A Twitch emote's own answer. Global emotes belong to user 0, whose follow
+// lookup fails when logged in ("service error at emote.owner.self.follower"). The
+// emote itself is there, but any error makes the app drop the answer and say
+// "Error loading emote data", so the errors are left out.
+NSData *twab_emoteCardRepair(NSData *data, NSURLRequest *request) {
+    NSUInteger index = 0;
+    NSString *eid = twab_cardEmoteId(request, &index, NULL);
+    if (!eid || !data.length) return data;
+    // 32.3 reads the errors and shows these cards itself.
+    static BOOL handled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        handled = v && [v compare:@"32.3" options:NSNumericSearch] != NSOrderedAscending;
+    });
+    if (handled) return data;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+    id op = json;
+    if ([json isKindOfClass:NSArray.class]) op = index < [json count] ? json[index] : nil;
+    if (![op isKindOfClass:NSMutableDictionary.class]) return data;
+    id d = op[@"data"], errors = op[@"errors"];
+    id emote = [d isKindOfClass:NSDictionary.class] ? d[@"emote"] : nil;
+    if (![errors isKindOfClass:NSArray.class] || ![errors count]) return data;
+    BOOL have = [emote isKindOfClass:NSDictionary.class];
+    os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] Twitch emote %{public}@ came with errors, %{public}s", eid,
+           have ? "kept the emote" : "and no emote");
+    if (!have) return data;
+    [op removeObjectForKey:@"errors"];
+    return [NSJSONSerialization dataWithJSONObject:json options:0 error:nil] ?: data;
+}
+
 // As the query goes out: a card reopened from the app's cache draws its label
 // straight away, and a Twitch emote's card must keep its own.
 void twab_emoteCardOpening(NSURLRequest *request) {
@@ -75,7 +118,10 @@ void twab_emoteCardOpening(NSURLRequest *request) {
     NSDictionary *entry = [tweakDefaults boolForKey:TWABKeyEmotesEnabled] ? twab_emoteEntry(eid) : nil;
     @synchronized (twab_cardLock()) {
         twab_cardLabel = entry ? twab_labelFor(entry, twab_cardCredits()[twab_creditKey(entry)]) : nil;
+        twab_cardId = entry ? [eid copy] : nil;
     }
+    if (entry) twab_emoteCardPrefetch(eid, entry, nil);
+    twab_emoteCardImageRefreshSoon();
 }
 
 // Who made it, from 7TV / FFZ (BTTV's lookup isn't public). Short wait: the
@@ -119,6 +165,9 @@ void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData
     NSDictionary *entry = eid ? twab_emoteEntry(eid) : nil;
     if (!entry) { done(data); return; }
     twab_fetchCredit(entry, ^(NSString *credit) {
+      // The card shows a spinner until this answer, so the image goes first and
+      // the card opens with it (the wait is capped).
+      twab_emoteCardPrefetch(eid, entry, ^{
         NSString *label = twab_labelFor(entry, credit);
         @synchronized (twab_cardLock()) { twab_cardLabel = label; }
         NSNull *none = NSNull.null;
@@ -135,6 +184,8 @@ void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData
         NSData *out = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
         os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] %{public}@: %{public}@", entry[@"word"], label);
         done(out ?: data);
+        twab_emoteCardImageRefreshSoon();
+      });
     });
 }
 

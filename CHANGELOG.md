@@ -5,6 +5,45 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.30 — December 3, 2026
+
+**Updated for Twitch 32.3.**
+
+**Open Twitch links in TwitchMods.** A Safari extension now comes with the app:
+tapping a twitch.tv channel, video or clip link in Safari opens it in TwitchMods.
+If you tap Cancel, an Open banner stays at the top of the page, in place of
+Safari's "download Twitch" banner.
+Turn it on in Settings → Apps → Safari → Extensions → Open in TwitchMods, and
+allow it on twitch.tv. Add ?web=1 to a link to stay in Safari. Not in the
+no-plugins IPA or the jailbreak packages.
+
+**Bigger, sharper emotes on the info card.** Tapping a 7TV, BTTV or FFZ emote
+now shows it at full quality, and wide ones use the free space next to the name
+instead of shrinking into a square.
+
+**Fixed the info card for Twitch's global emotes.** Tapping ones like <3 could
+say "Error loading emote data", because of an error on Twitch's side. Twitch
+fixed this in 32.3; this covers older versions.
+
+**Launch Screen no longer pulls you back.** Switching tabs in the first few
+seconds after opening the app could jump you back to your launch tab.
+
+**Unlisted VODs show up more reliably, in the right order.** Recover VODs could
+miss them if the list loaded before they were found, put them all at the top
+instead of by date, and didn't work on the older profile page some people
+still have.
+
+**Notification bell shows Off when it's off.** On a channel's profile, choosing
+Off in the bell menu turned notifications off but kept showing the previous
+choice, so it looked like it didn't work.
+
+**Fixed profiles not loading.** With ad blocking on, opening some channels'
+profiles could show just a Retry button, when the channel had a discount on
+subscriptions. The same problem could affect subscription, gifting and Bits
+screens and the user card in chat.
+
+---
+
 ## v0.1.29 — November 30, 2026
 
 **Unlisted broadcasts are labeled.** With Recover VODs on, the unlisted and

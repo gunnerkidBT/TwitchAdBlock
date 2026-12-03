@@ -7,9 +7,11 @@ and repacks into a new IPA ready for sideloading.
 
 Usage:
     python3 inject_ipa.py <input.ipa> <TwitchTTVLOL.dylib> [output.ipa]
-                          [--no-plugins] [--mod-version X.Y.Z]
+                          [--no-plugins] [--mod-version X.Y.Z] [--appex PATH]
 
 Options:
+    --appex PATH   Add an app extension (a built .appex folder) to PlugIns, with
+                   the app's version numbers. Skipped with --no-plugins.
     --no-plugins   Strip Payload/<App>.app/PlugIns (all app extensions) before
                    repacking. Each extension is a separate bundle ID that
                    consumes an App ID slot when sideloading; removing them lets
@@ -29,6 +31,7 @@ import shutil
 import os
 import tempfile
 import plistlib
+import zlib
 
 # Mach-O constants
 MH_MAGIC_64          = 0xFEEDFACF
@@ -202,6 +205,78 @@ def patch_ats(plist_path: str) -> None:
     print(f"  Set NSAppTransportSecurity.NSAllowsArbitraryLoads = True")
 
 
+def png_pixels(data: bytes):
+    """(width, height, RGBA bytes) of an 8-bit RGBA PNG, including Apple's
+    'CgBI' variant iOS app icons use (raw deflate, BGRA, premultiplied).
+    None for anything else."""
+    cgbi = data[12:16] == b"CgBI"
+    pos, idat, w = 8, b"", 0
+    while pos < len(data):
+        n = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        pos += 12 + n
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body[:13])
+            if depth != 8 or ctype != 6 or interlace:
+                return None
+        elif kind == b"IDAT":
+            idat += body
+    if not w:
+        return None
+    raw = zlib.decompressobj(-15).decompress(idat) if cgbi else zlib.decompress(idat)
+    stride, out, prev = w * 4, bytearray(), bytearray(w * 4)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - 4] if i >= 4 else 0
+            b, c = prev[i], (prev[i - 4] if i >= 4 else 0)
+            if f == 1: line[i] = (line[i] + a) & 255
+            elif f == 2: line[i] = (line[i] + b) & 255
+            elif f == 3: line[i] = (line[i] + (a + b) // 2) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if cgbi:
+            px = bytearray(line)
+            for i in range(0, stride, 4):
+                bl, g, r, al = px[i:i + 4]
+                if al:
+                    r, g, bl = (min(255, v * 255 // al) for v in (r, g, bl))
+                px[i:i + 4] = bytes((r, g, bl, al))
+            line = px
+        out += line
+    return w, h, bytes(out)
+
+
+def png_resize(w, h, px, size):
+    """Bilinear resize of RGBA pixels to size x size."""
+    out = bytearray(size * size * 4)
+    for y in range(size):
+        fy = (y + 0.5) * h / size - 0.5
+        y0 = min(max(int(fy), 0), h - 1); y1 = min(y0 + 1, h - 1); ty = min(max(fy - y0, 0), 1)
+        for x in range(size):
+            fx = (x + 0.5) * w / size - 0.5
+            x0 = min(max(int(fx), 0), w - 1); x1 = min(x0 + 1, w - 1); tx = min(max(fx - x0, 0), 1)
+            for c in range(4):
+                p00 = px[(y0 * w + x0) * 4 + c]; p01 = px[(y0 * w + x1) * 4 + c]
+                p10 = px[(y1 * w + x0) * 4 + c]; p11 = px[(y1 * w + x1) * 4 + c]
+                top = p00 + (p01 - p00) * tx; bot = p10 + (p11 - p10) * tx
+                out[(y * size + x) * 4 + c] = int(top + (bot - top) * ty + 0.5)
+    return bytes(out)
+
+
+def png_encode(w, h, px):
+    zero = bytes(1)
+    rows = b"".join(zero + px[y * w * 4:(y + 1) * w * 4] for y in range(h))
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
+    sig = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    return (sig + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
 def mod_build_offset(mod_version: str) -> int:
     """0.1.14 -> 114, 1.2.3 -> 10203. Strictly increasing across releases."""
     parts = [int(p) for p in mod_version.split(".")]
@@ -238,6 +313,14 @@ def main():
     no_plugins  = "--no-plugins" in args
     args        = [a for a in args if a != "--no-plugins"]
     mod_version = None
+    appex_src   = None
+    if "--appex" in args:
+        i = args.index("--appex")
+        if i + 1 >= len(args) or not os.path.isdir(args[i + 1]):
+            print("--appex needs a built .appex folder")
+            sys.exit(1)
+        appex_src = args[i + 1]
+        del args[i:i + 2]
     if "--mod-version" in args:
         i = args.index("--mod-version")
         if i + 1 >= len(args):
@@ -295,6 +378,49 @@ def main():
                     print(f"      - {d}")
             else:
                 print("  --no-plugins set but no PlugIns/ directory found — nothing to strip")
+
+        if appex_src and no_plugins:
+            print(f"  --appex skipped: --no-plugins builds carry no app extensions")
+        elif appex_src:
+            plugins_dir = os.path.join(tmpdir, f"Payload/{app_name}/PlugIns")
+            dest = os.path.join(plugins_dir, os.path.basename(appex_src.rstrip("/\\")))
+            os.makedirs(plugins_dir, exist_ok=True)
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(appex_src, dest)
+            # Same version and build as the app, and an identifier under the app's.
+            with open(os.path.join(tmpdir, f"Payload/{app_name}/Info.plist"), "rb") as f:
+                app_plist = plistlib.load(f)
+            ap = os.path.join(dest, "Info.plist")
+            with open(ap, "rb") as f:
+                data = f.read()
+            fmt = plistlib.FMT_BINARY if data.startswith(b"bplist") else plistlib.FMT_XML
+            ext = plistlib.loads(data)
+            for k in ("CFBundleShortVersionString", "CFBundleVersion"):
+                ext[k] = app_plist.get(k, ext.get(k))
+            suffix = ext.get("CFBundleIdentifier", "ext").split(".")[-1]
+            ext["CFBundleIdentifier"] = f"{app_plist.get('CFBundleIdentifier', 'tv.twitch')}.{suffix}"
+            with open(ap, "wb") as f:
+                plistlib.dump(ext, f, fmt=fmt)
+            print(f"  Added {os.path.basename(dest)} ({ext['CFBundleIdentifier']}, {ext['CFBundleVersion']})")
+            # Give it the app's own icon (the largest PNG the app lists), in place
+            # of the placeholder images/icon-*.png, so none is kept in the repo.
+            app_dir = os.path.join(tmpdir, f"Payload/{app_name}")
+            names = app_plist.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconFiles", [])
+            pngs = [os.path.join(app_dir, f) for f in os.listdir(app_dir)
+                    if f.endswith(".png") and any(f.startswith(n) for n in names)]
+            images = os.path.join(dest, "images")
+            if pngs and os.path.isdir(images) and not os.environ.get("TWAB_KEEP_APPEX_ICONS"):
+                best = max(pngs, key=os.path.getsize)
+                with open(best, "rb") as f:
+                    decoded = png_pixels(f.read())
+                # Each slot gets an image of its own size (icon-<N>.png is N x N):
+                # Safari wouldn't load the extension with one size in every slot.
+                for f in (os.listdir(images) if decoded else []):
+                    size = f[5:-4]
+                    if f.startswith("icon-") and f.endswith(".png") and size.isdigit():
+                        with open(os.path.join(images, f), "wb") as out:
+                            out.write(png_encode(int(size), int(size), png_resize(*decoded, int(size))))
+                print(f"  Extension icon: {os.path.basename(best)}")
 
         binary_path = os.path.join(tmpdir, binary_zip_path)
         frameworks_dir = os.path.join(tmpdir, f"Payload/{app_name}/Frameworks")

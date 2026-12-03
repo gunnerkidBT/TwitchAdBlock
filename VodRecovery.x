@@ -196,21 +196,37 @@ static NSArray *twab_recoveryParse(NSData *data, NSString *login) {
 NSArray *twab_recoveryForChannel(NSString *login) {
     if (!login.length || ![tweakDefaults boolForKey:TWABKeyRecoverVODs]) return nil;
     login = login.lowercaseString;
-    @synchronized (twab_recoveryLock()) {
-        NSDictionary *e = twab_recoveryChannels()[login];
-        if (e && [(NSDate *)e[@"at"] timeIntervalSinceNow] > -600) return e[@"list"];
-        if ([twab_recoveryInFlight() containsObject:login]) return e[@"list"];  // stale while refetching
-        [twab_recoveryInFlight() addObject:login];
+    // A lookup may already be running (opening a channel by name starts one).
+    // Wait for it: taking "still loading" as "none" left the list without them
+    // whenever the page's own request won the race.
+    for (int i = 0; ; i++) {
+        @synchronized (twab_recoveryLock()) {
+            NSDictionary *e = twab_recoveryChannels()[login];
+            if (e && [(NSDate *)e[@"at"] timeIntervalSinceNow] > -600) return e[@"list"];
+            if (![twab_recoveryInFlight() containsObject:login]) {
+                [twab_recoveryInFlight() addObject:login];
+                break;
+            }
+            if (e || i >= 180) return e[@"list"];  // stale while refetching, or 9 s
+        }
+        usleep(50000);
     }
     __block NSData *body = nil;
+    __block NSInteger status = 0;
+    __block NSError *failure = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSURL *u = [NSURL URLWithString:[kVodVodAPI stringByAppendingString:login]];
     [[twab_recoverySession() dataTaskWithRequest:[NSURLRequest requestWithURL:u] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
         if (code == 200) body = d;
+        status = code;
+        failure = e;
         dispatch_semaphore_signal(done);
     }] resume];
-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)9 * NSEC_PER_SEC));
+    BOOL late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)9 * NSEC_PER_SEC)) != 0;
+    if (late || !body)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Recover] channel %{public}@: VOD index not reached (%{public}s, status %ld, %{public}@)",
+               login, late ? "no answer in 9 s" : "answered", (long)status, late ? @"" : failure.localizedDescription ?: @"");
     NSArray *list = body ? twab_recoveryParse(body, login) : nil;
     @synchronized (twab_recoveryLock()) {
         if (list) twab_recoveryChannels()[login] = @{ @"list": list, @"at": [NSDate date] };
@@ -262,7 +278,7 @@ static NSString *twab_recoveryLabel(NSString *title) {
 }
 // The videos edges array to add to, plus the channel login from a row's owner.
 // GQL responses here are batched, so the root may be an array of operations.
-static NSMutableArray *twab_recoveryEdges(id root, NSString **loginOut) {
+static NSMutableArray *twab_recoveryEdges(id root, NSString **loginOut, NSDictionary **connOut) {
     NSArray *ops = [root isKindOfClass:NSArray.class] ? root : (root ? @[root] : @[]);
     for (id op in ops) {
         NSDictionary *data = [op isKindOfClass:NSDictionary.class] && [op[@"data"] isKindOfClass:NSDictionary.class] ? op[@"data"] : nil;
@@ -274,8 +290,13 @@ static NSMutableArray *twab_recoveryEdges(id root, NSString **loginOut) {
                 NSDictionary *c = [u[conn] isKindOfClass:NSDictionary.class] ? u[conn] : nil;
                 id edges = c[@"edges"];
                 if (![edges isKindOfClass:NSMutableArray.class] || ![edges count]) continue;
-                NSString *login = twab_digString(edges[0], @[@"node", @"owner", @"login"]);
-                if (login.length) { if (loginOut) *loginOut = login.lowercaseString; return edges; }
+                NSString *login = twab_digString(edges[0], @[@"node", @"owner", @"login"]) ?:
+                                  twab_digString(edges[0], @[@"node", @"owner", @"name"]);  // native
+                if (login.length) {
+                    if (loginOut) *loginOut = login.lowercaseString;
+                    if (connOut) *connOut = c;
+                    return edges;
+                }
             }
         }
     }
@@ -299,17 +320,69 @@ static NSString *twab_recoveryThumb(NSString *templateThumb, NSString *cdnBase) 
     return [out isEqualToString:templateThumb] ? nil : out;
 }
 
+// Which list this is: NO if it can't hold past broadcasts (highlights or
+// uploads only). *firstPage: no cursor yet. *byViews: sorted by views, not date.
+static BOOL twab_recoveryListKind(NSURLRequest *request, BOOL *firstPage, BOOL *byViews) {
+    *firstPage = YES; *byViews = NO;
+    id body = request.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
+    for (id op in ([body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[]))) {
+        NSString *name = twab_digString(op, @[@"operationName"]);
+        if (![name isEqual:@"UserVideos"] && ![name isEqual:@"VideosListVideos"]) continue;
+        if (twab_dig(op, @[@"variables", @"cursor"])) *firstPage = NO;
+        if ([twab_dig(op, @[@"variables", @"sort"]) isEqual:@"VIEWS"]) *byViews = YES;
+        id types = twab_dig(op, @[@"variables", @"types"]);
+        if ([types isKindOfClass:NSString.class]) types = @[types];
+        if ([types isKindOfClass:NSArray.class] && [types count] && ![types containsObject:@"ARCHIVE"]) return NO;
+    }
+    return YES;
+}
+
+// What a list is ordered by, for one row (date as an ISO string, or views).
+static id twab_recoverySortKey(NSDictionary *edge, BOOL byViews) {
+    NSDictionary *n = [edge isKindOfClass:NSDictionary.class] ? edge[@"node"] : nil;
+    if (byViews) return @(twab_digNumber(n, @[@"videoViewCount"]) ?: twab_digNumber(n, @[@"viewCount"]));
+    return twab_digString(n, @[@"publishedAt"]) ?: twab_digString(n, @[@"recordedAt"]) ?: @"";
+}
+
+// Hidden VODs already placed on an earlier page of a channel's list (so each
+// shows once, on the page its date falls in). Reset with the list's first page.
+static NSMutableDictionary<NSString *, NSMutableSet *> *twab_recoveryPlaced(void) {
+    static NSMutableDictionary *d; static dispatch_once_t o; dispatch_once(&o, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+
+// Twitch's native lists (ProfileVideos, UserVideos) name the fields differently,
+// and native Apollo needs every field present and non-null ones kept.
+static void twab_recoveryFillNative(NSMutableDictionary *node, NSDictionary *v, NSString *cdnBase) {
+    NSString *iso = twab_recoveryISO([v[@"epoch"] longLongValue]);
+    if (node[@"title"]) node[@"title"] = twab_recoveryLabel(v[@"title"]);
+    if (node[@"viewCount"]) node[@"viewCount"] = v[@"views"];
+    if (iso && node[@"recordedAt"]) node[@"recordedAt"] = iso;
+    for (NSString *k in @[@"tinyVideoThumbnail", @"smallVideoThumbnail", @"mediumVideoThumbnail", @"largeVideoThumbnail"])
+        if ([node[k] isKindOfClass:NSString.class]) node[k] = twab_recoveryThumb(node[k], cdnBase) ?: @"";
+    id mute = node[@"muteInfo"];  // another VOD's marks
+    if ([mute isKindOfClass:NSMutableDictionary.class] && mute[@"mutedSegmentConnection"])
+        mute[@"mutedSegmentConnection"] = NSNull.null;
+    if ([node[@"contentTags"] isKindOfClass:NSMutableArray.class]) node[@"contentTags"] = [NSMutableArray array];
+}
+
 void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)(NSData *out)) {
     if (![tweakDefaults boolForKey:TWABKeyRecoverVODs] || !data.length) { done(data); return; }
+    BOOL firstPage, byViews;
+    if (!twab_recoveryListKind(request, &firstPage, &byViews)) { done(data); return; }
     id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
     NSString *login = nil;
-    NSMutableArray *edges = twab_recoveryEdges(root, &login);
+    NSDictionary *conn = nil;
+    NSMutableArray *edges = twab_recoveryEdges(root, &login, &conn);
+    id pageInfo = twab_dig(conn, @[@"pageInfo", @"hasNextPage"]);
+    BOOL lastPage = pageInfo && ![pageInfo boolValue];  // no pageInfo: a shelf, not a list
     if (!edges || !login.length) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Recover] inject: no videos edges/login in response (%lu bytes)", (unsigned long)data.length);
         done(data); return;
     }
     id template = edges[0];
-    NSString *templateThumb = twab_digString(template, @[@"node", @"previewThumbnailURL"]);
+    BOOL native = twab_dig(template, @[@"node", @"videoTitle"]) == nil;
+    NSString *templateThumb = twab_digString(template, @[@"node", native ? @"mediumVideoThumbnail" : @"previewThumbnailURL"]);
     // Remember a real video id for this channel, to seed playback templates.
     NSString *realVid = twab_digString(template, @[@"node", @"id"]);
     twab_recoveryNoteRealVideo(login, realVid);
@@ -317,24 +390,44 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
         NSArray *list = twab_recoveryForChannel(login);
         NSMutableSet *have = [NSMutableSet set];
         for (id e in edges) { id bid = twab_dig(e, @[@"node", @"broadcastIdentifier", @"id"]); if (bid) [have addObject:bid]; }
+        // This page covers rows from its oldest (or least viewed) one up; a hidden
+        // VOD goes on the first page that reaches it, so the order stays right
+        // across pages. The last page takes whatever is left.
+        id oldest = nil;
+        for (id e in edges) {
+            id k = twab_recoverySortKey(e, byViews);
+            if (!oldest || [k compare:oldest] == NSOrderedAscending) oldest = k;
+        }
+        NSString *listKey = [NSString stringWithFormat:@"%@|%d", login, byViews];
+        NSMutableSet *placed;
+        @synchronized (twab_recoveryLock()) {
+            if (firstPage || !twab_recoveryPlaced()[listKey]) twab_recoveryPlaced()[listKey] = [NSMutableSet set];
+            placed = twab_recoveryPlaced()[listKey];
+        }
         NSMutableArray *add = [NSMutableArray array];
         for (NSDictionary *v in list) {
             if ([v[@"public"] boolValue] || ![v[@"bytes"] boolValue]) continue;  // only hidden + still on CDN
             NSString *sid = v[@"id"];
             if ([have containsObject:sid]) continue;
+            @synchronized (twab_recoveryLock()) { if ([placed containsObject:sid]) continue; }
+            id key = byViews ? (id)v[@"views"] : (id)(twab_recoveryISO([v[@"epoch"] longLongValue]) ?: @"");
+            if (!lastPage && oldest && [key compare:oldest] == NSOrderedAscending) continue;  // belongs further down
+            @synchronized (twab_recoveryLock()) { [placed addObject:sid]; }
             NSMutableDictionary *edge = twab_recoveryDeepMutable(template);
             NSMutableDictionary *node = [edge[@"node"] isKindOfClass:NSMutableDictionary.class] ? edge[@"node"] : nil;
             if (!node) continue;
             node[@"id"] = sid;
-            node[@"videoTitle"] = twab_recoveryLabel(v[@"title"]);
+            if (!native) node[@"videoTitle"] = twab_recoveryLabel(v[@"title"]);
             node[@"lengthSeconds"] = @((long long)[v[@"duration"] doubleValue]);
-            node[@"videoViewCount"] = v[@"views"];
+            if (!native) node[@"videoViewCount"] = v[@"views"];
             node[@"publishedAt"] = twab_recoveryISO([v[@"epoch"] longLongValue]) ?: node[@"publishedAt"];
             if (node[@"previewThumbnailURL"]) node[@"previewThumbnailURL"] = @"";
             if ([node[@"broadcastIdentifier"] isKindOfClass:NSMutableDictionary.class]) node[@"broadcastIdentifier"][@"id"] = sid;
             if ([node objectForKey:@"game"]) node[@"game"] = [NSNull null];
-            if ([node objectForKey:@"self"]) node[@"self"] = [NSNull null];
-            if ([edge objectForKey:@"cursor"]) edge[@"cursor"] = [NSNull null];
+            if (!native) {
+                if ([node objectForKey:@"self"]) node[@"self"] = [NSNull null];
+                if ([edge objectForKey:@"cursor"]) edge[@"cursor"] = [NSNull null];
+            }
             [add addObject:edge];
         }
         // Resolve each hidden VOD's CDN folder (bounded) to fill its thumbnail —
@@ -350,7 +443,8 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
                 dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
                 dispatch_group_enter(tg);
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    NSString *thumb = twab_recoveryThumb(templateThumb, twab_recoveryCdnBase(sid));
+                    NSString *base = twab_recoveryCdnBase(sid);
+                    NSString *thumb = twab_recoveryThumb(templateThumb, base);
                     if (thumb) @synchronized (thumbs) { thumbs[sid] = thumb; }
                     dispatch_semaphore_signal(gate);
                     dispatch_group_leave(tg);
@@ -363,13 +457,46 @@ void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)
             @synchronized (thumbs) { ready = [thumbs copy]; }
             for (NSMutableDictionary *edge in add) {
                 NSString *thumb = ready[edge[@"node"][@"id"]];
-                if (thumb) edge[@"node"][@"previewThumbnailURL"] = thumb;
+                if (thumb && !native) edge[@"node"][@"previewThumbnailURL"] = thumb;
+            }
+        }
+        // The index can say a VOD is still stored after Twitch deleted its files
+        // (every server then answers 403). One we've checked and found gone
+        // wouldn't play, so it's left out; one still being checked stays.
+        NSMutableArray *purged = [NSMutableArray array];
+        for (NSMutableDictionary *edge in add) {
+            NSString *sid = edge[@"node"][@"id"], *base;
+            @synchronized (twab_recoveryLock()) { base = twab_recoveryResolved()[sid]; }
+            if ([base isEqual:@""]) [purged addObject:edge];
+        }
+        if (purged.count) {
+            [add removeObjectsInArray:purged];
+            os_log(OS_LOG_DEFAULT, "[TWAB-Recover] %{public}@: left out %lu whose files are gone", login, (unsigned long)purged.count);
+        }
+        if (native) {
+            NSMutableDictionary *bySid = [NSMutableDictionary dictionary];
+            for (NSDictionary *v in list) bySid[v[@"id"]] = v;
+            for (NSMutableDictionary *edge in add) {
+                NSString *sid = edge[@"node"][@"id"], *base;
+                @synchronized (twab_recoveryLock()) { base = twab_recoveryResolved()[sid]; }
+                twab_recoveryFillNative(edge[@"node"], bySid[sid], base);
             }
         }
         NSUInteger added = add.count;
-        if (added) { [add addObjectsFromArray:edges]; [edges setArray:add]; }
+        if (added) {
+            // In the list's own order; ties keep Twitch's order (stable sort).
+            [add addObjectsFromArray:edges];
+            NSArray *sorted = [add sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(id a, id b) {
+                return [twab_recoverySortKey(b, byViews) compare:twab_recoverySortKey(a, byViews)];
+            }];
+            [edges setArray:sorted];
+        }
         NSData *out = added ? ([NSJSONSerialization dataWithJSONObject:root options:0 error:nil] ?: data) : data;
-        os_log(OS_LOG_DEFAULT, "[TWAB-Recover] %{public}@: added %lu hidden VODs to the list", login, (unsigned long)added);
+        NSUInteger hidden = 0, gone = 0;
+        for (NSDictionary *v in list) if (![v[@"public"] boolValue]) { hidden++; if (![v[@"bytes"] boolValue]) gone++; }
+        os_log(OS_LOG_DEFAULT, "[TWAB-Recover] %{public}@ (%{public}s page): added %lu hidden VODs; index has %lu, %lu hidden, %lu of those gone",
+               login, native ? "native" : "React Native", (unsigned long)added, (unsigned long)list.count,
+               (unsigned long)hidden, (unsigned long)gone);
         done(out);
     });
 }
