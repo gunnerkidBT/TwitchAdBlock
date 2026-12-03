@@ -2,7 +2,7 @@
 .theos/
 packages/
 *.dSYM
-Resources
+/Resources
 CHANGELOG.technical.md
 proxies.local.txt
 Secrets.h

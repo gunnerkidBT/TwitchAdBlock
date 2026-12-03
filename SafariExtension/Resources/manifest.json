@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Open in TwitchMods",
+  "description": "Opens twitch.tv channel, video and clip links in TwitchMods instead of Safari. Add ?web=1 to a link to stay in Safari.",
+  "version": "1.0",
+  "icons": {
+    "48": "images/icon-48.png",
+    "96": "images/icon-96.png",
+    "128": "images/icon-128.png",
+    "256": "images/icon-256.png",
+    "512": "images/icon-512.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://twitch.tv/*",
+        "*://www.twitch.tv/*",
+        "*://m.twitch.tv/*",
+        "*://clips.twitch.tv/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "images/icon-128.png"
+      ],
+      "matches": [
+        "*://twitch.tv/*",
+        "*://www.twitch.tv/*",
+        "*://m.twitch.tv/*",
+        "*://clips.twitch.tv/*"
+      ]
+    }
+  ]
+}
