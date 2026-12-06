@@ -51,6 +51,7 @@ extern NSString *const TWABKeyHideLeaderboard;
 extern NSString *const TWABKeyHideSubscribe;
 // BOOL - Declutter: remove the Bits (cheer) button from the chat box.
 extern NSString *const TWABKeyHideBits;
+extern NSString *const TWABKeyHideSharedChatBanner;
 // BOOL - Declutter: remove the bar under the player and let chat use its space.
 // Its buttons come back while the channel info panel is open.
 extern NSString *const TWABKeyHideChannelBar;
@@ -101,6 +102,11 @@ extern NSString *const TWABKeyDefaultQuality;
 // NSInteger - the same on cellular: 0 = same as Wi-Fi,
 // TWABQualityTwitchOnCellular = Twitch Default.
 extern NSString *const TWABKeyDefaultQualityCellular;
+// BOOL - Fix Stuck Age Verification: drop Twitch's native "Verify your age"
+// gate (AgeGatingViewController) and lift its playback/navigation blocks. The
+// DeclaredAgeRange entitlement a resigned build can't carry makes the gate
+// loop forever. Default YES.
+extern NSString *const TWABKeyFixAgeGate;
 enum { TWABQualityTwitchOnCellular = 1, TWABQualitySource = 99999 };
 // BOOL - Sub-only VODs: when a VOD's usher playlist is refused (sub-only),
 // rebuild it from the CDN so it plays. Experimental, default NO.

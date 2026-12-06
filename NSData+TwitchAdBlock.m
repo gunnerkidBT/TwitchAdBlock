@@ -322,6 +322,20 @@ static void twab_deepNullify(NSMutableDictionary *dict, BOOL *dirty, int depth) 
 static void twab_nullifyCommunityHighlight(NSMutableDictionary *data, NSString *opName, BOOL *dirty) {
     if (![data isKindOfClass:NSMutableDictionary.class]) return;
     BOOL wasDirty = *dirty;
+    // Channel points goals sit in channel.communityPointsSettings, the same
+    // cached object the chat box's points button reads. Nulling the whole
+    // object hid the points button once this arrived (issue #29), so only
+    // the goals list is emptied.
+    if ([opName isEqualToString:@"CommunityChallengeGoals"]) {
+        NSMutableDictionary *settings = twab_dig(data, @[@"channel", @"communityPointsSettings"]);
+        if ([settings isKindOfClass:NSMutableDictionary.class] &&
+            [settings[@"goals"] isKindOfClass:NSArray.class] && [settings[@"goals"] count]) {
+            settings[@"goals"] = [NSMutableArray array];
+            *dirty = YES;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Hide] emptied channel points goals");
+        }
+        return;
+    }
     twab_deepNullify(data, dirty, 0);
     if (*dirty && !wasDirty)
         os_log(OS_LOG_DEFAULT, "[TWAB-Hide] nullified %{public}@ community highlight", opName);
@@ -442,9 +456,29 @@ id twab_stripPreloadFeedAds(id result, NSUInteger depth) {
     return (out && !error) ? out : self;
 }
 
+// Drop campaigns can reward their top gifters (rewardGroups[].leaderboardConfig,
+// "Top 5 gifters unlock a badge!"). The leaderboard strip picks its
+// top-supporter campaign from those, so clearing them keeps the strip away
+// while the drop card itself stays.
+static void twab_clearLeaderboardConfigs(id node, int depth, BOOL *dirty) {
+    if (depth > 10) return;
+    if ([node isKindOfClass:NSMutableDictionary.class]) {
+        NSMutableDictionary *d = node;
+        if (d[@"leaderboardConfig"] && d[@"leaderboardConfig"] != (id)kCFNull) {
+            d[@"leaderboardConfig"] = [NSNull null];
+            *dirty = YES;
+        }
+        for (id v in d.allValues) twab_clearLeaderboardConfigs(v, depth + 1, dirty);
+    } else if ([node isKindOfClass:NSArray.class]) {
+        for (id v in (NSArray *)node) twab_clearLeaderboardConfigs(v, depth + 1, dirty);
+    }
+}
+
 // Hide Leaderboard: answer ChannelLeaderboards as if the streamer had turned all
 // leaderboards off, so Twitch drops the strip itself and leaves no gap.
 - (NSData *)twab_dataHidingLeaderboardsForRequest:(NSURLRequest *)request {
+    // Other settings hold some of these responses too (drops).
+    if (![tweakDefaults boolForKey:TWABKeyHideLeaderboard]) return self;
     id json = [NSJSONSerialization JSONObjectWithData:self options:NSJSONReadingMutableContainers error:nil];
     if (!json) return self;
     BOOL dirty = NO;
@@ -452,7 +486,25 @@ id twab_stripPreloadFeedAds(id result, NSUInteger depth) {
     for (NSUInteger i = 0; i < ops.count; i++) {
         NSMutableDictionary *op = ops[i];
         if (![op isKindOfClass:NSMutableDictionary.class]) continue;
-        if (![twab_responseOperationName(op, request, i) isEqualToString:@"ChannelLeaderboards"]) continue;
+        NSString *opName = twab_responseOperationName(op, request, i);
+        // A sub campaign (e.g. "Sub for Norway26") has its own top-supporter
+        // board, shown in the same strip (issue #29, studytme). No board = no
+        // top supporter, so the strip isn't drawn for it.
+        if ([opName isEqualToString:@"CampaignTopSupporters"]) {
+            NSDictionary *d = op[@"data"];
+            NSDictionary *u = [d isKindOfClass:NSDictionary.class] ? d[@"user"] : nil;
+            NSMutableDictionary *ch = [u isKindOfClass:NSDictionary.class] ? u[@"channel"] : nil;
+            if ([ch isKindOfClass:NSMutableDictionary.class] && ch[@"campaignLeaderboard"]) {
+                ch[@"campaignLeaderboard"] = [NSNull null];
+                dirty = YES;
+            }
+            continue;
+        }
+        if ([opName isEqualToString:@"DropChannelCampaignsProgress"]) {
+            twab_clearLeaderboardConfigs(op[@"data"], 0, &dirty);
+            continue;
+        }
+        if (![opName isEqualToString:@"ChannelLeaderboards"]) continue;
         NSDictionary *data = op[@"data"];
         NSDictionary *user = [data isKindOfClass:NSDictionary.class] ? data[@"user"] : nil;
         if (![user isKindOfClass:NSDictionary.class]) continue;
@@ -592,6 +644,18 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
                 twab_emptyStoryShelf(op[@"data"], &dirty);
             if ([op[@"data"] isKindOfClass:NSMutableDictionary.class] && twab_isStoryAccessOperation(opName))
                 twab_denyStoryAccess(op[@"data"], opName, &dirty);
+        }
+        // Partner Plus goal ("Help me earn points to reach Plus Level 2"),
+        // shown in the leaderboard strip: a goal, so it follows Sub Goal.
+        // Twitch only draws it when canShowWidget is true.
+        if (hideHighlights && [opName isEqualToString:@"PartnerPlusPublic"] &&
+            [tweakDefaults boolForKey:TWABKeyHideSubGoal]) {
+            NSMutableDictionary *program = twab_dig(op, @[@"data", @"plusStatus", @"partnerPlusProgram"]);
+            if ([program isKindOfClass:NSMutableDictionary.class] && [program[@"canShowWidget"] boolValue]) {
+                program[@"canShowWidget"] = @NO;
+                dirty = YES;
+                os_log(OS_LOG_DEFAULT, "[TWAB-Hide] hid Partner Plus goal");
+            }
         }
         if (hideHighlights && opName) {
             NSString *settingKey = twab_highlightSettingForOp(opName);

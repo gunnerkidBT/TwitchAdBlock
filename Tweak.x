@@ -661,7 +661,7 @@ static NSData *twab_padEmoteToSquare(NSData *data, BOOL pad) {
 static NSCache *twab_emoteFitCache(void) {
   static NSCache *cache;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 400; });
+  dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 400; cache.totalCostLimit = 40 << 20; });
   return cache;
 }
 
@@ -692,12 +692,29 @@ static NSData *twab_cachedFitEmote(NSURL *url, NSData *data) {
   if (!url) return nil;
   id hit = [twab_emoteFitCache() objectForKey:twab_fitKey(url)];
   if (!hit) {
-    NSData *disk = [NSData dataWithContentsOfFile:twab_fitDiskPath(url)];
+    NSString *path = twab_fitDiskPath(url);
+    NSData *disk = [NSData dataWithContentsOfFile:path];
     if (!disk) return nil;
     hit = disk.length ? disk : (id)kCFNull;
-    [twab_emoteFitCache() setObject:hit forKey:twab_fitKey(url)];
+    [twab_emoteFitCache() setObject:hit forKey:twab_fitKey(url) cost:disk.length];
+    // Older builds wrote an empty file for "leave as is"; store the bytes so
+    // the emote can be served from disk next time.
+    if (!disk.length && data.length)
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [data writeToFile:path atomically:YES];
+      });
   }
   return hit == (id)kCFNull ? data : hit;
+}
+
+// The finished emote on disk, for serving a repeat request without the
+// network (RN drops its decoded images when the app is backgrounded, then
+// asks again for every emote on screen).
+NSURL *twab_emoteLocalFileURL(NSURL *url) {
+  if (!url) return nil;
+  NSString *path = twab_fitDiskPath(url);
+  NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+  return [attrs fileSize] > 0 ? [NSURL fileURLWithPath:path] : nil;
 }
 
 // Original width/height of emote images we've padded, by URL — padding
@@ -732,9 +749,9 @@ static NSData *twab_fitEmoteImage(NSURL *url, NSData *data) {
   twab_recordEmoteAspect(url, data);
   NSData *padded = twab_padEmoteToSquare(data, YES);
   if (url) {
-    [twab_emoteFitCache() setObject:padded ?: (id)kCFNull forKey:twab_fitKey(url)];
+    [twab_emoteFitCache() setObject:padded ?: (id)kCFNull forKey:twab_fitKey(url) cost:padded.length];
     NSString *path = twab_fitDiskPath(url);
-    NSData *toWrite = padded ?: [NSData data];
+    NSData *toWrite = padded ?: data;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       [toWrite writeToFile:path atomically:YES];
     });
@@ -798,6 +815,39 @@ static void twab_emoteNetEnd(NSURL *url, CFAbsoluteTime firstByte, double padMs,
     os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] slow: %.0fms total, first byte after %.0fms, processing %.0fms, %lu bytes %{public}@%{public}@",
            total, firstByte ? (firstByte - st.doubleValue) * 1000 : -1, padMs,
            (unsigned long)bytes, url.host, url.path);
+}
+
+// Failed emote downloads (HTTP error or network error). The first few are
+// logged in full, then a running count every 25.
+static void twab_emoteNetFailed(NSURL *url, NSInteger status, NSError *error) {
+  @synchronized (NSNull.null) { [twab_emoteNetStarts removeObjectForKey:url.absoluteString ?: @""]; }
+  static _Atomic int failures;
+  int n = atomic_fetch_add(&failures, 1) + 1;
+  if (n <= 10 || n % 25 == 0)
+    os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] failed #%d: HTTP %ld %{public}@ %{public}@%{public}@",
+           n, (long)status, error.localizedDescription ?: @"", url.host, url.path);
+}
+
+// Padding jobs run on their own queue, a few at a time. Logs when a backlog
+// builds up (a big channel's emotes all arriving at once).
+static void twab_emotePadAsync(dispatch_block_t job) {
+  static NSOperationQueue *queue;
+  static _Atomic int peakLogged;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    queue = [NSOperationQueue new];
+    queue.name = @"twab.emote.pad";
+    queue.maxConcurrentOperationCount = 3;
+    queue.qualityOfService = NSQualityOfServiceUserInitiated;
+  });
+  int w = (int)queue.operationCount + 1;
+  if (w >= 50 && w >= atomic_load(&peakLogged) + 50) {
+    atomic_store(&peakLogged, w);
+    os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] %d emotes waiting to be processed", w);
+  } else if (w == 1) {
+    atomic_store(&peakLogged, 0);
+  }
+  [queue addOperationWithBlock:^{ @autoreleasepool { job(); } }];
 }
 
 static NSData *twab_bufferEmoteChunk(NSData *data, NSURLSessionDataTask *task) {
@@ -1068,25 +1118,37 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
   }
   NSURL *url = task.originalRequest.URL;
   CFAbsoluteTime start = [objc_getAssociatedObject(task, &twab_emoteStartKey) doubleValue];
+  NSInteger status = [task.response isKindOfClass:NSHTTPURLResponse.class]
+      ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
+  if (task.error || (status && (status < 200 || status >= 300))) {
+    // A failed download isn't an image: pass it on untouched (the slot stays
+    // blank, as it would without the mod) and say why.
+    twab_emoteNetFailed(url, status, task.error);
+    twab_deliverEmote(delegate, session, task, buf);
+    complete();
+    return YES;
+  }
   NSData *cached = buf.length ? twab_cachedFitEmote(url, buf) : buf;
   if (cached) {
-    if (!task.error) twab_emoteNetEnd(url, start, 0, nil, buf.length);
+    twab_emoteNetEnd(url, start, 0, nil, buf.length);
     twab_deliverEmote(delegate, session, task, cached);
     complete();
     return YES;
   }
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+  // A few at a time: a big channel asks for hundreds of emotes at once, and
+  // each animated one is decoded and re-encoded frame by frame.
+  twab_emotePadAsync(^{
     CFAbsoluteTime padStart = CFAbsoluteTimeGetCurrent();
     NSData *out = twab_fitEmoteImage(url, buf);
     CFAbsoluteTime padMs = (CFAbsoluteTimeGetCurrent() - padStart) * 1000;
     void (^finish)(void) = ^{
       twab_deliverEmote(delegate, session, task, out);
       complete();
-      if (!task.error) twab_emoteNetEnd(url, start, padMs, nil, buf.length);
+      twab_emoteNetEnd(url, start, padMs, nil, buf.length);
     };
     NSOperationQueue *q = session.delegateQueue;
     if (q) [q addOperationWithBlock:finish];
-    else finish();
+    else dispatch_async(dispatch_get_main_queue(), finish);
   });
   return YES;
 }
@@ -1128,7 +1190,9 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   if ([delegate isKindOfClass:objc_getClass("RCTHTTPRequestHandler")]) {
     BOOL needHold = NO;
     if ([tweakDefaults boolForKey:TWABKeyHideLeaderboard] &&
-        twab_requestNamesOperation(dataTask.originalRequest, @"ChannelLeaderboards"))
+        (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelLeaderboards") ||
+         twab_requestNamesOperation(dataTask.originalRequest, @"CampaignTopSupporters") ||
+         twab_requestNamesOperation(dataTask.originalRequest, @"DropChannelCampaignsProgress")))
       needHold = YES;
     if (!needHold && [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights] &&
         (twab_requestNamesOperation(dataTask.originalRequest, @"GetPinnedChat") ||
@@ -1137,6 +1201,7 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
          twab_requestNamesOperation(dataTask.originalRequest, @"GetViewablePoll") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"GetActiveGoals") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"CommunityChallengeGoals") ||
+         twab_requestNamesOperation(dataTask.originalRequest, @"PartnerPlusPublic") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"ChannelDropsCampaigns") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"DropChannelCampaignsProgress")))
       needHold = YES;
@@ -1462,6 +1527,8 @@ static BOOL twab_shouldHideTestID(NSString *testID) {
     return [tweakDefaults boolForKey:TWABKeyHideSubscribe];
   if ([testID isEqualToString:@"chat-tray-button-bits"])
     return [tweakDefaults boolForKey:TWABKeyHideBits];
+  if ([testID isEqualToString:@"collaboration-cohost-button"])  // "Live and Sharing Chat With"
+    return [tweakDefaults boolForKey:TWABKeyHideSharedChatBanner];
   if ([testID isEqualToString:@"channel-leaderboard-strip-pressable"])
     return [tweakDefaults boolForKey:TWABKeyHideLeaderboard];
   if ([testID isEqualToString:@"feed-recaps-shelf-absorb"])
@@ -1494,11 +1561,25 @@ static BOOL twab_containsChatInput(UIView *view, int depth) {
   return NO;
 }
 
+// A chat-tray-button-* view that itself holds another tray button is a
+// container of several, not one button, so hiding it would take the others too.
+static BOOL twab_containsOtherTrayButton(UIView *view, int depth) {
+  if (depth <= 0) return NO;
+  for (UIView *sub in view.subviews) {
+    if ([sub.accessibilityIdentifier hasPrefix:@"chat-tray-button-"]) return YES;
+    if (twab_containsOtherTrayButton(sub, depth - 1)) return YES;
+  }
+  return NO;
+}
+
 static BOOL twab_isSafeChatButton(UIView *view, NSString *testID) {
   if (![testID hasPrefix:@"chat-tray-button-"]) return YES;
   CGSize s = view.bounds.size;
-  BOOL big = s.width > 80 || s.height > 80;
-  BOOL hasInput = twab_containsChatInput(view, 8);
+  // A tray button can widen with a label (Bits "expanded", more room on
+  // channels without channel points), so width gets more slack than height.
+  // Holding the text field, or wrapping another tray button, rules it out.
+  BOOL big = s.width > 180 || s.height > 60;
+  BOOL hasInput = twab_containsChatInput(view, 8) || twab_containsOtherTrayButton(view, 8);
   static int logs;
   if (logs < 12 && (s.width > 0 || hasInput)) {
     logs++;
@@ -1527,6 +1608,26 @@ static BOOL twab_shouldRemoveTestID(NSString *testID) {
 // moves up with it. The bar's height animates, so the banner tracks what was
 // applied and only adds the difference.
 static char twab_barShiftKey, twab_barCenterKey, twab_touchExtensionKey, twab_touchCutoffKey;
+// What the collapse changed, so switching Hide Channel Bar off can undo it:
+// views it unclipped, the region mask it added. Set once anything was
+// collapsed this session; views that weren't on screen when the switch went
+// off are undone as they come back (twab_undoBarOnView).
+static char twab_unclippedKey, twab_regionMaskKey;
+static BOOL twab_barCollapsed;
+
+// The channel points rewards pane's scroller (parent "tray-body", confirmed
+// on-device). Recognised each time rather than marked, so a recycled view
+// carries nothing over.
+static BOOL twab_isPaneScroller(UIView *v) {
+  return [v isKindOfClass:UIScrollView.class] &&
+         [v.superview.accessibilityIdentifier isEqualToString:@"tray-body"];
+}
+
+static void twab_unclipForBar(UIView *v) {
+  if (!v.clipsToBounds || twab_isPaneScroller(v)) return;
+  v.clipsToBounds = NO;
+  objc_setAssociatedObject(v, &twab_unclippedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 static BOOL twab_isPanelOnlyTestID(NSString *testID) {
   return [testID isEqualToString:@"channel-metadata"] ||
@@ -1591,7 +1692,21 @@ static void twab_updateScrollMask(UIScrollView *scroll) {
   [CATransaction commit];
 }
 
+// In a window, sized, and neither it nor a parent hidden. Opacity isn't
+// checked: the shared chat pill fades in, and it must count while it does.
+static BOOL twab_isShown(UIView *v) {
+  if (!v.window || v.bounds.size.height < 1) return NO;
+  for (UIView *p = v; p && p != p.window; p = p.superview)
+    if (p.hidden) return NO;
+  return YES;
+}
+
+static void twab_restoreDecluttered(UIView *view);
+
 static void twab_collapseChannelBar(UIView *changed) {
+  // A collapse queued (dispatch_async) before the switch went off must not
+  // run after the undo.
+  if (![tweakDefaults boolForKey:TWABKeyHideChannelBar]) return;
   UIView *layout = changed.superview;
   while (layout && ![layout.accessibilityIdentifier isEqualToString:@"theatre-portrait-layout"])
     layout = layout.superview;
@@ -1618,17 +1733,51 @@ static void twab_collapseChannelBar(UIView *changed) {
     twab_findTestID(layout, button, 20).hidden = !panelOpen || twab_shouldHideTestID(button);
   }
 
-  for (UIView *v = list; v && v != layout; v = v.superview) v.clipsToBounds = NO;
+  // Shared chat: with the panel closed, Twitch floats a "Live and Sharing Chat
+  // With" pill at the top of the bar's space. Chat and banners only move up as
+  // far as its bottom edge, or the pinned card slid under it (issue #29).
+  // Shared chat: with the panel closed, Twitch floats its collaboration view
+  // (testID collaboration-metadata) at the top of the bar's space: the "Live
+  // and Sharing Chat With" pill, or for a while a "Stream Together Session
+  // Started" notice in its place. Chat and banners only move up as far as its
+  // bottom edge, or pinned cards and drops slid under it (issue #29). With Hide
+  // Shared Chat Banner on, the whole view goes (it has a background, so hiding
+  // only the pill left a blank strip) and chat gets all the room.
+  CGFloat room = height;
+  UIView *collab = twab_findTestID(layout, @"collaboration-metadata", 20);
+  if (collab) {
+    if (!panelOpen && [tweakDefaults boolForKey:TWABKeyHideSharedChatBanner]) {
+      if (!collab.hidden) {
+        objc_setAssociatedObject(collab, &twab_declutterHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        collab.hidden = YES;
+      }
+    } else {
+      twab_restoreDecluttered(collab);
+    }
+  }
+  if (!panelOpen && twab_isShown(collab)) {
+    CGFloat barTop = CGRectGetMinY([bar convertRect:bar.bounds toView:nil]);
+    CGFloat covered = CGRectGetMaxY([collab convertRect:collab.bounds toView:nil]) + 4 - barTop;
+    if (covered > 4) room = MAX(0, height - covered);
+    static CGFloat lastRoom = -1;
+    if (fabs(room - lastRoom) >= 1 && (lastRoom = room, YES))
+      os_log(OS_LOG_DEFAULT, "[TWAB-Hide] shared chat view covers %.0f of the bar's %.0f, chat moves up %.0f",
+             covered, height, room);
+  }
+
+  twab_barCollapsed = YES;
+  for (UIView *v = list; v && v != layout; v = v.superview) twab_unclipForBar(v);
   for (UIView *sub in list.subviews) {
-    if (![sub isKindOfClass:UIScrollView.class]) continue;
-    sub.clipsToBounds = NO;
-    objc_setAssociatedObject(sub, &twab_touchExtensionKey, @(height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (![sub isKindOfClass:UIScrollView.class] || twab_isPaneScroller(sub)) continue;
+    twab_unclipForBar(sub);
+    objc_setAssociatedObject(sub, &twab_touchExtensionKey, @(room), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   }
   CALayer *mask = region.layer.mask;
   if (!mask) {
     mask = [CALayer layer];
     mask.backgroundColor = UIColor.whiteColor.CGColor;
     region.layer.mask = mask;
+    objc_setAssociatedObject(region, &twab_regionMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     os_log(OS_LOG_DEFAULT, "[TWAB-Hide] chat drawing into channel bar space, bar height %.0f", height);
   }
   // The message scroller is unclipped so its rows can draw up into the bar's
@@ -1638,7 +1787,7 @@ static void twab_collapseChannelBar(UIView *changed) {
   // because the channel points button lives in the list and would be cut off.
   BOOL masked = NO;
   for (UIView *sub in list.subviews) {
-    if (![sub isKindOfClass:UIScrollView.class]) continue;
+    if (![sub isKindOfClass:UIScrollView.class] || twab_isPaneScroller(sub)) continue;
     if (!objc_getAssociatedObject(sub, &twab_scrollMaskKey)) {
       CALayer *m = [CALayer layer];
       m.backgroundColor = UIColor.whiteColor.CGColor;
@@ -1665,12 +1814,22 @@ static void twab_collapseChannelBar(UIView *changed) {
   }
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  mask.frame = CGRectMake(0, -height, region.bounds.size.width, region.bounds.size.height + height);
+  mask.frame = CGRectMake(0, -room, region.bounds.size.width, region.bounds.size.height + room);
   [CATransaction commit];
 
   // Pinned messages and offers live in chat-top-of-chat. With the panel open they
   // stay in Twitch's own spot, below it, instead of sliding behind it.
-  CGFloat shift = panelOpen ? 0 : height;
+  // An expanded hype train is taller than the space it's given, so moved up its
+  // top band (the only way to collapse it) slid behind the video (issue #29).
+  // While it's expanded, banners stay in Twitch's own spot.
+  BOOL trainOpen = twab_isShown(twab_findTestID(layout, @"highlight-hype-train-expanded", 40));
+  static BOOL lastTrainOpen;
+  if (trainOpen != lastTrainOpen) {
+    lastTrainOpen = trainOpen;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Hide] hype train %{public}s, banners %{public}s",
+           trainOpen ? "expanded" : "collapsed", trainOpen ? "stay below the bar space" : "move up");
+  }
+  CGFloat shift = panelOpen || trainOpen ? 0 : room;
   NSMutableArray *banners = [NSMutableArray array];
   twab_collectTestID(layout, @"chat-top-banner-carousel", 20, banners);
   UIView *pinned = twab_findTestID(layout, @"chat-top-of-chat", 20);
@@ -1699,11 +1858,11 @@ static void twab_collapseChannelBar(UIView *changed) {
 
   // React Native drops touches outside a parent unless its own layout says a child
   // overflows, so every parent of what moved takes touches that far up too.
-  objc_setAssociatedObject(list, &twab_touchExtensionKey, @(height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(list, &twab_touchExtensionKey, @(room), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (pinned) [moved addObject:pinned];
   for (UIView *m in moved) {
     for (UIView *v = m.superview; v && v != layout; v = v.superview)
-      objc_setAssociatedObject(v, &twab_touchExtensionKey, @(height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      objc_setAssociatedObject(v, &twab_touchExtensionKey, @(room), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   }
 }
 
@@ -1720,6 +1879,105 @@ static void twab_restoreDecluttered(UIView *view) {
   if (!objc_getAssociatedObject(view, &twab_declutterHiddenKey)) return;
   objc_setAssociatedObject(view, &twab_declutterHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   view.hidden = NO;
+}
+
+// Hide Channel Bar switched off: put back everything twab_collapseChannelBar
+// changed (clipping, masks, moved banners, touch areas, hidden panel views).
+// Without this the leftovers stayed until the next stream, and a goal banner
+// moved up into the bar's old space drew over chat.
+static int twab_undoBarOnView(UIView *view) {
+  int undone = 0;
+  if (objc_getAssociatedObject(view, &twab_unclippedKey)) {
+    objc_setAssociatedObject(view, &twab_unclippedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.clipsToBounds = YES;
+    undone++;
+  }
+  const void *maskKeys[] = {&twab_scrollMaskKey, &twab_regionMaskKey};
+  for (int i = 0; i < 2; i++) {
+    const void *key = maskKeys[i];
+    CALayer *ours = objc_getAssociatedObject(view, key);
+    if (!ours) continue;
+    if (view.layer.mask == ours) view.layer.mask = nil;
+    objc_setAssociatedObject(view, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    undone++;
+  }
+  if (objc_getAssociatedObject(view, &twab_barShiftKey)) {
+    twab_moveAboveChat(view, 0);
+    objc_setAssociatedObject(view, &twab_barShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, &twab_barCenterKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    undone++;
+  }
+  objc_setAssociatedObject(view, &twab_touchExtensionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(view, &twab_touchCutoffKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  NSString *testID = view.accessibilityIdentifier;
+  if (twab_isPanelOnlyTestID(testID) && view.hidden && !twab_shouldHideTestID(testID)) {
+    view.hidden = NO;
+    undone++;
+  }
+  if ([testID isEqualToString:@"stage-inflow-metadata"]) twab_restoreDecluttered(view);
+  return undone;
+}
+
+// For views as they lay out or come back on screen while the switch is off:
+// a stream screen in another tab or a recycled view wasn't reached by the walk.
+static void twab_undoBarIfNeeded(UIView *view) {
+  if (twab_barCollapsed && ![tweakDefaults boolForKey:TWABKeyHideChannelBar]) twab_undoBarOnView(view);
+}
+
+static int twab_expandChannelBarIn(UIView *view, int depth) {
+  int undone = twab_undoBarOnView(view);
+  if (depth > 0)
+    for (UIView *sub in view.subviews) undone += twab_expandChannelBarIn(sub, depth - 1);
+  return undone;
+}
+
+static void twab_expandChannelBar(void) {
+  if (!twab_barCollapsed) return;
+  int undone = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  for (UIWindow *window in UIApplication.sharedApplication.windows)
+    undone += twab_expandChannelBarIn(window, 120);
+#pragma clang diagnostic pop
+  os_log(OS_LOG_DEFAULT, "[TWAB-Hide] channel bar shown again, undid %d changes", undone);
+}
+
+// The channel points rewards pane must clip its own content: unclipped (Hide
+// Channel Bar unclips scrollers under chat-message-list and the containers
+// above it), the grid drew over chat and the chat box when scrolled, while
+// touches stayed inside the pane (issue #29, iPhone SE, Watch Streak card on
+// top). Its scroller is marked so the collapse leaves it alone.
+static void twab_keepPaneClipped(UIView *anchor) {
+  UIView *s = anchor.superview;
+  for (int k = 0; k < 14 && s && !twab_isPaneScroller(s); k++) {
+    NSString *aid = s.accessibilityIdentifier;
+    if ([aid isEqualToString:@"chat-message-list"] || [aid isEqualToString:@"theatre-portrait-layout"]) return;
+    s = s.superview;
+  }
+  if (!twab_isPaneScroller(s)) return;
+  CALayer *ours = objc_getAssociatedObject(s, &twab_scrollMaskKey);
+  BOOL fixedMask = NO, fixedClip = NO;
+  if (ours) {
+    if (s.layer.mask == ours) s.layer.mask = nil;
+    objc_setAssociatedObject(s, &twab_scrollMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(s, &twab_touchExtensionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    fixedMask = YES;
+  }
+  if (!s.clipsToBounds) {
+    s.clipsToBounds = YES;
+    objc_setAssociatedObject(s, &twab_unclippedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    fixedClip = YES;
+  }
+  static int logs;
+  if (logs < 4) {
+    logs++;
+    NSMutableString *chain = [NSMutableString string];
+    for (UIView *p = s; p && p != s.window; p = p.superview)
+      [chain appendFormat:@" > %@[%@]%s", NSStringFromClass(p.class), p.accessibilityIdentifier ?: @"",
+                          p.clipsToBounds ? "" : "(unclipped)"];
+    os_log(OS_LOG_DEFAULT, "[TWAB-Box] points pane via %{public}@: clip fixed=%d mask removed=%d;%{public}@",
+           anchor.accessibilityIdentifier, fixedClip, fixedMask, chain);
+  }
 }
 
 // Hide "From Channels You Follow": emptying the bar's data left the Live feed on
@@ -1864,10 +2122,8 @@ static CGFloat twab_chatTextScale(void) {
 }
 
 static CGFloat twab_emoteScale(void) {
-  NSInteger idx = [tweakDefaults integerForKey:TWABKeyChatEmoteScale];
-  if (idx == 1) return 1.25;
-  if (idx == 2) return 1.5;
-  return 1.0;
+  // Extra Large (2) was removed from Emote Size; a saved 2 counts as Large.
+  return [tweakDefaults integerForKey:TWABKeyChatEmoteScale] >= 1 ? 1.25 : 1.0;
 }
 
 // Hook RCTFont to scale font size directly for chat text. We modify the `size`
@@ -1922,6 +2178,27 @@ static BOOL twab_isChatMessageLine(NSString *str) {
   return [str rangeOfString:needle].location != NSNotFound;
 }
 
+// Emote Size grows each chat emote from its left edge (twab_scaleEmoteIfNeeded).
+// Leave that much space after every emote in the message part of the line
+// (kern on its attachment character), so a bigger emote never covers the text
+// after it. Badges sit before the name and are left alone.
+static void twab_roomForScaledEmotes(NSMutableAttributedString *s, CGFloat emoteScale) {
+  NSString *str = s.string;
+  NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
+  NSRange cut = [str rangeOfString:sep];
+  if (cut.location == NSNotFound) return;
+  NSUInteger start = NSMaxRange(cut);
+  if (start >= s.length) return;
+  [s enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(start, s.length - start) options:0
+             usingBlock:^(NSTextAttachment *att, NSRange range, BOOL *stop) {
+    if (![att isKindOfClass:[NSTextAttachment class]]) return;
+    CGRect b = att.bounds;
+    // Same size floor twab_scaleEmoteIfNeeded uses (badges and small icons stay put).
+    if (b.size.width < 20 || b.size.height < 20) return;
+    [s addAttribute:NSKernAttributeName value:@(round((emoteScale - 1.0) * b.size.width)) range:range];
+  }];
+}
+
 %hook RCTTextLayoutManager
 - (NSAttributedString *)_nsAttributedStringFromAttributedString:(const void *)attributedString {
   NSAttributedString *result = twab_emoteCardLabelText(%orig);
@@ -1930,9 +2207,13 @@ static BOOL twab_isChatMessageLine(NSString *str) {
     twab_widenSentAttachments(result);
   }
   CGFloat scale = twab_chatTextScale();
-  if (fabs(scale - 1.0) < 0.01 || result.length == 0 || !twab_isChatMessageLine(result.string)) return result;
+  CGFloat emoteScale = twab_emoteScale();
+  BOOL textScaled = fabs(scale - 1.0) >= 0.01, emotesScaled = fabs(emoteScale - 1.0) >= 0.01;
+  if ((!textScaled && !emotesScaled) || result.length == 0 || !twab_isChatMessageLine(result.string)) return result;
 
   NSMutableAttributedString *scaled = [result mutableCopy];
+  if (emotesScaled) twab_roomForScaledEmotes(scaled, emoteScale);
+  if (!textScaled) return scaled;
   [scaled enumerateAttribute:NSFontAttributeName
                      inRange:NSMakeRange(0, scaled.length)
                      options:0
@@ -1987,9 +2268,9 @@ static void twab_scaleEmoteIfNeeded(UIView *view);
 // ─── Live declutter ─────────────────────────────────────────────────────────
 // Settings switches for stream-screen buttons apply to what's on screen right
 // away, instead of waiting for the next stream. Hiding the channel bar applies
-// live too; showing it again (undoing the masks and moved banners) waits for
-// the next stream, as does showing the leaderboard again (its data was
-// already emptied).
+// live, and so does showing it again (twab_expandChannelBar undoes the masks,
+// clipping and moved banners). Showing the leaderboard again waits for the
+// next stream (its data was already emptied).
 static void twab_applyDeclutterIn(UIView *view, NSMutableArray *regions, int depth) {
   static Class rnView;
   if (!rnView) rnView = objc_getClass("RCTViewComponentView");
@@ -2009,6 +2290,11 @@ static void twab_applyDeclutterIn(UIView *view, NSMutableArray *regions, int dep
       }
     } else if (twab_shouldHideTestID(testID) && twab_isSafeChatButton(view, testID)) {
       if (!wasHidden) {
+        if ([testID isEqualToString:@"channel-leaderboard-strip-pressable"]) {
+          static int logs;
+          if (logs++ < 8) os_log(OS_LOG_DEFAULT, "[TWAB-Hide] hid leaderboard strip %.0fx%.0f (parent %.0f tall)",
+                                 view.bounds.size.width, view.bounds.size.height, view.superview.bounds.size.height);
+        }
         objc_setAssociatedObject(view, &twab_declutterHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         view.hidden = YES;
       }
@@ -2027,6 +2313,7 @@ static void twab_applyDeclutterNow(void) {
   for (UIWindow *window in UIApplication.sharedApplication.windows)
     twab_applyDeclutterIn(window, regions, 120);
 #pragma clang diagnostic pop
+  if (![tweakDefaults boolForKey:TWABKeyHideChannelBar]) twab_expandChannelBar();
   if ([tweakDefaults boolForKey:TWABKeyHideChannelBar]) {
     for (UIView *region in regions) {
       twab_collapseChannelBar(region);
@@ -2041,17 +2328,123 @@ static void twab_applyDeclutterNow(void) {
 // TWABSettingsVC.m: a stream opened, so waiting setting changes are in effect.
 extern void twab_settingsStreamOpened(void);
 
+// A chat tray button shown earlier (mid-layout it looked like more than a
+// button) is hidden again once it's a plain button. Issue #29 threedogg:
+// Bits stayed visible after ~1 in 4 resumes.
+static void twab_rehideTrayButton(UIView *view) {
+  NSString *testID = view.accessibilityIdentifier;
+  if (![testID hasPrefix:@"chat-tray-button-"] || !view.window || view.bounds.size.width <= 0) return;
+  if (objc_getAssociatedObject(view, &twab_declutterHiddenKey)) return;
+  if (!twab_shouldHideTestID(testID) || !twab_isSafeChatButton(view, testID)) return;
+  objc_setAssociatedObject(view, &twab_declutterHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  view.hidden = YES;
+  static int rehides;
+  if (rehides++ < 10)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Hide] re-hid %{public}@ (%.0fx%.0f)", testID, view.bounds.size.width, view.bounds.size.height);
+}
+
+// ─── Chat row growth log (diagnostic) ───────────────────────────────────────
+// Issue #29: a new chat message is drawn, then its row grows a frame later
+// and the list nudges. This logs when a row's height changes after it first
+// appeared, and which views (by testID / class) appeared in it meanwhile, so
+// the cause shows up in a device log as [TWAB-RowGrow].
+
+static char twab_rowHeightKey, twab_rowSnapKey;
+
+// Each message is a view with testID "chat-message-row" (confirmed on device:
+// list > content > chat-message-row > gesture detector > chat-message-block).
+static BOOL twab_isChatRow(UIView *v) {
+  return [v.accessibilityIdentifier isEqualToString:@"chat-message-row"];
+}
+
+// testIDs (or class names, for unnamed image/text views) in a row, with counts.
+static NSCountedSet *twab_rowSnapshot(UIView *row) {
+  NSCountedSet *set = [NSCountedSet set];
+  NSMutableArray *stack = [NSMutableArray arrayWithObject:row];
+  static Class imgCls, textCls;
+  if (!imgCls) { imgCls = objc_getClass("RCTImageComponentView"); textCls = objc_getClass("RCTParagraphComponentView"); }
+  int visited = 0;
+  while (stack.count && visited++ < 300) {
+    UIView *v = stack.lastObject;
+    [stack removeLastObject];
+    NSString *aid = v.accessibilityIdentifier;
+    if (aid.length) {
+      // Collapse per-item ids: chat-emote-wrapper-123 -> chat-emote-wrapper-*
+      NSRange r = [aid rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet];
+      [set addObject:r.location != NSNotFound && r.location > 4 ? [[aid substringToIndex:r.location] stringByAppendingString:@"*"] : aid];
+    }
+    if (v != row && ((imgCls && [v isKindOfClass:imgCls]) || (textCls && [v isKindOfClass:textCls])))
+      [set addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f", NSStringFromClass(v.class), v.bounds.size.width, v.bounds.size.height]];
+    [stack addObjectsFromArray:v.subviews];
+  }
+  return set;
+}
+
+static NSString *twab_snapshotDiff(NSCountedSet *before, NSCountedSet *after) {
+  NSMutableArray *parts = [NSMutableArray array];
+  for (NSString *k in after) {
+    NSInteger d = (NSInteger)[after countForObject:k] - (NSInteger)[before countForObject:k];
+    if (d > 0) [parts addObject:[NSString stringWithFormat:@"+%ld %@", (long)d, k]];
+  }
+  for (NSString *k in before) {
+    NSInteger d = (NSInteger)[before countForObject:k] - (NSInteger)[after countForObject:k];
+    if (d > 0) [parts addObject:[NSString stringWithFormat:@"-%ld %@", (long)d, k]];
+  }
+  return parts.count ? [parts componentsJoinedByString:@", "] : @"(no view changes)";
+}
+
+static void twab_watchChatRow(UIView *row) {
+  static int logs;
+  if (logs >= 40 || !twab_isChatRow(row)) return;
+  CGFloat h = row.bounds.size.height;
+  NSArray *prev = objc_getAssociatedObject(row, &twab_rowHeightKey);  // [height, first-seen time]
+  if (!prev) {
+    if (h < 1) return;
+    objc_setAssociatedObject(row, &twab_rowHeightKey, @[@(h), @(CACurrentMediaTime())], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(row, &twab_rowSnapKey, twab_rowSnapshot(row), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static BOOL announced;
+    if (!announced) { announced = YES; os_log(OS_LOG_DEFAULT, "[TWAB-RowGrow] watching chat rows"); }
+    return;
+  }
+  CGFloat old = [prev[0] doubleValue];
+  if (fabs(h - old) < 1) return;
+  double age = CACurrentMediaTime() - [prev[1] doubleValue];
+  NSCountedSet *now = twab_rowSnapshot(row);
+  // Only growth soon after the row appeared is the nudge; later changes are
+  // recycling or rotation.
+  if (age < 3.0) {
+    logs++;
+    os_log(OS_LOG_DEFAULT, "[TWAB-RowGrow] row %.0f -> %.0f after %.0fms: %{public}@",
+           old, h, age * 1000, twab_snapshotDiff(objc_getAssociatedObject(row, &twab_rowSnapKey), now));
+  }
+  objc_setAssociatedObject(row, &twab_rowHeightKey, @[@(h), prev[1]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(row, &twab_rowSnapKey, now, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 %hook RCTViewComponentView
 - (void)setAccessibilityIdentifier:(NSString *)identifier {
   %orig;
   UIView *view = (UIView *)self;
   if ([identifier isEqualToString:@"chat-message-region"]) twab_settingsStreamOpened();
+  if ([identifier isEqualToString:@"channel-points-reward-grid"] ||
+      [identifier isEqualToString:@"channel-points-powerups-section"] ||
+      [identifier isEqualToString:@"channel-points-empty"]) {
+    __weak UIView *weakPane = view;
+    dispatch_async(dispatch_get_main_queue(), ^{ twab_keepPaneClipped(weakPane); });
+  }
   // New buttons and banners aren't attached yet, so they're checked once they are.
   if ((twab_isPanelOnlyTestID(identifier) || [identifier isEqualToString:@"chat-top-banner-carousel"] ||
-       [identifier isEqualToString:@"chat-top-of-chat"]) &&
+       [identifier isEqualToString:@"chat-top-of-chat"] ||
+       [identifier isEqualToString:@"collaboration-cohost-button"] ||
+       [identifier isEqualToString:@"collaboration-metadata"] ||
+       [identifier isEqualToString:@"highlight-hype-train-expanded"]) &&
       [tweakDefaults boolForKey:TWABKeyHideChannelBar]) {
     __weak UIView *weakNew = view;
     dispatch_async(dispatch_get_main_queue(), ^{ twab_collapseChannelBar(weakNew); });
+    // The shared chat pill animates in; measure it again once it's settled.
+    if ([identifier hasPrefix:@"collaboration-"])
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(),
+                     ^{ twab_collapseChannelBar(weakNew); });
   }
   if (twab_shouldRemoveTestID(identifier)) {
     objc_setAssociatedObject(view, &twab_declutterHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2073,6 +2466,8 @@ extern void twab_settingsStreamOpened(void);
 - (void)updateLayoutMetrics:(const void *)layoutMetrics oldLayoutMetrics:(const void *)oldLayoutMetrics {
   %orig;
   UIView *view = (UIView *)self;
+  twab_undoBarIfNeeded(view);
+  twab_watchChatRow(view);
   // A wide emote's slot can widen after its image was laid out.
   if ([view.accessibilityIdentifier hasPrefix:@"chat-emote-wrapper-"]) {
     static Class imgCls;
@@ -2089,8 +2484,11 @@ extern void twab_settingsStreamOpened(void);
       view.hidden = YES;
     } else {
       twab_restoreDecluttered(view);
-      os_log(OS_LOG_DEFAULT, "[TWAB-Hide] %{public}@ is not just a button here, left visible", testID);
+      os_log(OS_LOG_DEFAULT, "[TWAB-Hide] %{public}@ is not just a button here (%.0fx%.0f), left visible",
+             testID, view.bounds.size.width, view.bounds.size.height);
     }
+  } else {
+    twab_rehideTrayButton(view);
   }
   if ([testID isEqualToString:@"feed-recaps-shelf-absorb"] && [tweakDefaults boolForKey:TWABKeyHideRecapsBar]) {
     __weak UIView *weakShelf = view;
@@ -2105,7 +2503,10 @@ extern void twab_settingsStreamOpened(void);
        [testID isEqualToString:@"channel-metadata-collapsible"] ||
        twab_isPanelOnlyTestID(testID) ||
        [testID isEqualToString:@"chat-top-of-chat"] ||
-       [testID isEqualToString:@"chat-top-banner-carousel"]) &&
+       [testID isEqualToString:@"chat-top-banner-carousel"] ||
+       [testID isEqualToString:@"collaboration-cohost-button"] ||
+       [testID isEqualToString:@"collaboration-metadata"] ||
+       [testID isEqualToString:@"highlight-hype-train-expanded"]) &&
       [tweakDefaults boolForKey:TWABKeyHideChannelBar]) {
     twab_collapseChannelBar(view);
     __weak UIView *weakView = view;
@@ -2130,8 +2531,21 @@ extern void twab_settingsStreamOpened(void);
   if (cutoff && point.y >= cutoff.doubleValue) return NO;
   return %orig || twab_pointInExtendedTop((UIView *)self, point);
 }
+- (void)didMoveToWindow {
+  %orig;
+  if (((UIView *)self).window) {
+    twab_undoBarIfNeeded((UIView *)self);
+    twab_rehideTrayButton((UIView *)self);
+  }
+}
 - (void)prepareForRecycle {
   twab_restoreDecluttered((UIView *)self);
+  objc_setAssociatedObject(self, &twab_rowHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(self, &twab_rowSnapKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (objc_getAssociatedObject(self, &twab_unclippedKey)) {
+    objc_setAssociatedObject(self, &twab_unclippedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((UIView *)self).clipsToBounds = YES;
+  }
   objc_setAssociatedObject(self, &twab_touchCutoffKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(self, &twab_touchExtensionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(self, &twab_barShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2224,7 +2638,12 @@ static NSDictionary *twab_dvrInjectProps(NSDictionary *props, NSString *module, 
 // Hide Channel Bar: keep the message mask in place as the chat scrolls.
 - (void)layoutSubviews {
   %orig;
+  twab_undoBarIfNeeded((UIView *)self);
   twab_updateScrollMask((UIScrollView *)self);
+}
+- (void)didMoveToWindow {
+  %orig;
+  if (((UIView *)self).window) twab_undoBarIfNeeded((UIView *)self);
 }
 %end
 
@@ -2270,6 +2689,13 @@ static void twab_layoutWideEmote(UIView *view) {
   // emote would cover its neighbours.
   CGFloat slotW = view.superview.bounds.size.width;
   if (q <= 0 || h < 10 || h > 80 || slotW < h * 1.15) {
+    static int skipLogs;
+    NSString *eid = twab_chatEmoteId(view);
+    if (q > 0 && skipLogs < 6) {
+      skipLogs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] wide emote %{public}@ not grown: h=%.0f slot=%.0f ratio=%.2f",
+             eid, h, slotW, q);
+    }
     twab_restoreWideEmote(view);
     return;
   }
@@ -2311,9 +2737,29 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
     return;
   }
   CGSize sz = view.bounds.size;
-  if (sz.width < 20 || sz.height < 20) return;
-  if (!twab_isInsideChatMessageList(view)) return;
-  view.transform = CGAffineTransformMakeScale(totalScale, totalScale);
+  BOOL small = sz.width < 20 || sz.height < 20;
+  BOOL inList = !small && twab_isInsideChatMessageList(view);
+  if (small || !inList) {
+    // Issue #29: your own sent 7TV/BTTV/FFZ emotes looked smaller than the
+    // same emote from others, about Emote Size's 1.25. Log chat emotes we skip
+    // (first few) with the view chain, to see which check they miss.
+    static int skipLogs;
+    NSString *eid = twab_chatEmoteId(view);
+    if (eid && skipLogs < 8) {
+      skipLogs++;
+      NSMutableArray *chain = [NSMutableArray array];
+      for (UIView *v = view.superview; v && chain.count < 14; v = v.superview)
+        [chain addObject:v.accessibilityIdentifier.length ? v.accessibilityIdentifier : NSStringFromClass(v.class)];
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] emote %{public}@ not resized (%{public}s, %.0fx%.0f) via %{public}@",
+             eid, small ? "small" : "outside chat list", sz.width, sz.height,
+             [chain componentsJoinedByString:@" < "]);
+    }
+    return;
+  }
+  // Grow from the left edge, not the centre, so a bigger emote doesn't
+  // cover the username in front of it.
+  view.transform = CGAffineTransformMake(totalScale, 0, 0, totalScale,
+                                         (totalScale - 1.0) * sz.width / 2.0, 0);
   twab_unclipToChatList(view);
 }
 
@@ -2350,6 +2796,99 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
   twab_restoreWideEmote(v);
   twab_emoteCardImageReset(v);
   %orig;
+}
+%end
+
+// ─── Animated emotes in sync ────────────────────────────────────────────────
+// Browsers (and so the 7TV/BTTV/FFZ extensions) play every copy of the same
+// animated image from one clock, so a wall of the same emote moves together.
+// React Native gives each image view its own timeline starting when it
+// appeared. Before each display-link tick, set the view's frame position from
+// a shared clock instead: the frame the image would be on if it had been
+// playing since boot, looped. RN's own tick then lands on that frame.
+@interface RCTUIImageViewAnimated : UIImageView
+@property (nonatomic, strong) UIImage *animatedImage;
+@property (nonatomic, assign) NSUInteger totalFrameCount;
+@property (nonatomic, assign) NSUInteger currentFrameIndex;
+@property (nonatomic, assign) NSTimeInterval currentTime;
+@property (nonatomic, assign) BOOL bufferMiss;
+@end
+
+static char twab_animEndsKey;
+
+// Cumulative end time of each frame (last = loop length), kept on the image.
+static NSArray<NSNumber *> *twab_animFrameEnds(UIImage *img, NSUInteger n) {
+  NSArray *ends = objc_getAssociatedObject(img, &twab_animEndsKey);
+  if (ends.count == n) return ends;
+  SEL durSel = sel_registerName("animatedImageDurationAtIndex:");
+  if (![img respondsToSelector:durSel]) return nil;
+  NSMutableArray *m = [NSMutableArray arrayWithCapacity:n];
+  double total = 0;
+  for (NSUInteger i = 0; i < n; i++) {
+    double d = ((NSTimeInterval (*)(id, SEL, NSUInteger))objc_msgSend)(img, durSel, i);
+    total += d > 0 ? d : 0.1;
+    [m addObject:@(total)];
+  }
+  objc_setAssociatedObject(img, &twab_animEndsKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return m;
+}
+
+static void twab_syncAnimatedFrame(RCTUIImageViewAnimated *v, CADisplayLink *link) {
+  if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return;
+  // A frame not decoded yet: RN waits for it; resync once it's there.
+  if (v.bufferMiss) return;
+  NSUInteger n = v.totalFrameCount;
+  UIImage *img = v.animatedImage;
+  if (n < 2 || !img) return;
+  NSArray<NSNumber *> *ends = twab_animFrameEnds(img, n);
+  double total = ends.lastObject.doubleValue;
+  if (ends.count != n || total <= 0) return;
+  double now = CACurrentMediaTime();
+  double toNext = link.targetTimestamp - now;  // what RN adds this tick
+  double t = fmod(link.targetTimestamp, total);
+  NSUInteger i = 0;
+  while (i < n - 1 && ends[i].doubleValue <= t) i++;
+  double offset = t - (i ? ends[i - 1].doubleValue : 0);
+  if (v.currentFrameIndex == i) {
+    v.currentTime = offset - toNext;  // RN adds toNext, stays on frame i
+  } else {
+    // Put it on the frame before, due now: RN steps onto frame i at offset.
+    NSUInteger prev = (i + n - 1) % n;
+    double prevDur = ends[prev].doubleValue - (prev ? ends[prev - 1].doubleValue : 0);
+    v.currentFrameIndex = prev;
+    v.currentTime = prevDur + offset - toNext;
+  }
+}
+
+%hook RCTUIImageViewAnimated
+- (void)displayDidRefresh:(CADisplayLink *)link {
+  twab_syncAnimatedFrame((RCTUIImageViewAnimated *)self, link);
+  %orig;
+}
+%end
+
+// React Native decodes a still image down to the size its view has when the
+// load starts. A wide emote's view starts as the h×h slot and is grown
+// afterwards (twab_layoutWideEmote), so the small bitmap was stretched:
+// blurry wide stills, while animated ones (never downscaled) stayed sharp
+// (issue #29). Our emotes are requested with no target size, so RN decodes
+// them at the file's full size (64 px tall at 2x; tiny in memory).
+%hook RCTImageLoader
+- (id)loadImageWithURLRequest:(NSURLRequest *)request size:(CGSize)size scale:(CGFloat)scale
+                      clipped:(BOOL)clipped resizeMode:(NSInteger)resizeMode priority:(NSInteger)priority
+                  attribution:(const void *)attribution progressBlock:(id)progress
+             partialLoadBlock:(id)partial completionBlock:(id)completion {
+  NSURL *u = request.URL;
+  NSArray<NSString *> *parts = u.pathComponents;
+  if (size.width > 0 && [u.host hasSuffix:@"jtvnw.net"] && [u.path containsString:@"emoticons/v2/"] &&
+      parts.count > 3 && parts[3].longLongValue >= 9000000000LL) {
+    static int logs;
+    if (logs++ < 3)
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] decoding emote %{public}@ at full size (view asked for %.0fx%.0f)",
+             parts[3], size.width, size.height);
+    size = CGSizeZero;
+  }
+  return %orig(request, size, scale, clipped, resizeMode, priority, attribution, progress, partial, completion);
 }
 %end
 
@@ -2737,6 +3276,7 @@ static void twab_clearFollowingAds(id self) {
 // good the moment the user taps a tab, so we never fight them.
 static BOOL twab_userPickedTab = NO;
 static BOOL twab_launchChecking = NO;  // between first appearance and the last re-check
+static BOOL twab_launchTouched = NO;   // any touch since launch: the Home page is theirs now
 // Declutter → Hide "+" (Create): position the Create tab had before we removed
 // it (-1 = not removed). Saved launch-tab positions are the original ones.
 static NSInteger twab_removedTabIndex = -1;
@@ -2893,6 +3433,10 @@ void twab_applySettingsLive(void) {
 // where one would be, means the user is choosing.
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
+    if (!twab_launchTouched && event.type == UIEventTypeTouches) {
+        for (UITouch *t in event.allTouches)
+            if (t.phase == UITouchPhaseBegan) { twab_launchTouched = YES; break; }
+    }
     if (twab_launchChecking && !twab_userPickedTab && event.type == UIEventTypeTouches) {
         UITabBarController *tbc = twab_tabBarController;
         UIWindow *window = (UIWindow *)self;
@@ -2952,10 +3496,15 @@ static UIScrollView *twab_findPagedScrollView(UIView *root) {
 // Defined later in this file — scans all windows for the "Go Ad-Free" upsell.
 static void twab_handleAdFree(void);
 
+// Issue #29: Twitch's pager sometimes jumps back to Live after our switch,
+// and Live then stays blank (the pager thinks the other page is showing)
+// until you swipe. So the later checks look again and, while nobody has
+// touched the screen, switch again (up to 3 times in all).
 static BOOL twab_applyHomeSubTab(id self, NSString *when) {
     static BOOL userSwiped = NO;
-    static BOOL applied = NO;
-    if (userSwiped || applied) return YES;
+    static int applied = 0;
+    if (userSwiped || applied >= 3) return YES;
+    if (applied && twab_launchTouched) return YES;
     if (![tweakDefaults objectForKey:TWABKeyLaunchSubTab]) return YES;
     if ([tweakDefaults integerForKey:TWABKeyLaunchTab] != 0) return YES;
     NSInteger sub = [tweakDefaults integerForKey:TWABKeyLaunchSubTab];
@@ -2974,7 +3523,10 @@ static BOOL twab_applyHomeSubTab(id self, NSString *when) {
     CGFloat currentX = sv.contentOffset.x;
     if (fabs(currentX - desired) < 1.0) return YES;
 
-    applied = YES;
+    if (applied)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Launch] homeSubTab moved back to page %.0f at %{public}@, switching again",
+               currentX / pageWidth, when);
+    applied++;
     SEL sel = @selector(selectViewControllerAtIndex:animated:);
     if ([self respondsToSelector:sel]) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Launch] homeSubTab via selectVC:%ld at %{public}@", (long)sub, when);
@@ -3386,6 +3938,8 @@ static void twab_checkClass(const char *name) {
     [tweakDefaults setBool:YES forKey:TWABKeyHideAdFreeButton];
   if (![tweakDefaults objectForKey:TWABKeyBlockTracking])
     [tweakDefaults setBool:YES forKey:TWABKeyBlockTracking];
+  if (![tweakDefaults objectForKey:TWABKeyFixAgeGate])
+    [tweakDefaults setBool:YES forKey:TWABKeyFixAgeGate];
   // Saved values of settings that were removed.
   for (NSString *gone in @[@"TWDismissPinnedSeconds", @"TWHighlightDeletedNotes", @"TWFitWideEmotes"])
     if ([tweakDefaults objectForKey:gone]) [tweakDefaults removeObjectForKey:gone];

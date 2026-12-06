@@ -17,13 +17,13 @@ extern NSUserDefaults *tweakDefaults;
 @property (nonatomic, readonly) NSString *name;
 @property (nonatomic, readonly) float framerate;
 @property (nonatomic, readonly) NSInteger bitrate;
-@property (nonatomic, readonly) NSArray<NSString *> *sourceGroups;
+@property (nonatomic, readonly) NSArray *sourceGroups;  // strings, or IVSSourceGroup
 @end
 
 @interface IVSPlayer : NSObject
 @property (nonatomic, readonly) NSArray<IVSQuality *> *qualities;
 @property (nonatomic, readonly) IVSQuality *quality;
-@property (nonatomic, readonly) NSString *sourceGroup;
+@property (nonatomic, readonly) id sourceGroup;  // IVSSourceGroup on 32.3, not a string
 @property (nonatomic, readonly) BOOL autoQualityMode;
 @end
 
@@ -87,13 +87,51 @@ static NSInteger twab_qualityLines(IVSQuality *q) {
   return q.name.integerValue;
 }
 
+// A source group as a string to compare. Streams with both a landscape and a
+// portrait feed (dual format) give the player an IVSSourceGroup object, not a
+// string; calling -length on it crashed opening those channels. Reads the
+// first string-returning name-like getter; nil (no filtering) if none.
+static NSString *twab_groupKey(id g) {
+  if (!g) return nil;
+  if ([g isKindOfClass:NSString.class]) return g;
+  static const char *names[] = {"name", "identifier", "groupId", "groupID", "sourceGroup", "rawValue", "value"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    Method m = class_getInstanceMethod(object_getClass(g), sel_registerName(names[i]));
+    if (!m) continue;
+    char ret[8] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    if (ret[0] != '@') continue;
+    id v = ((id (*)(id, SEL))method_getImplementation(m))(g, method_getName(m));
+    if ([v isKindOfClass:NSString.class]) return v;
+  }
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSMutableArray *found = [NSMutableArray array];
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(object_getClass(g), &n);
+    for (unsigned int i = 0; i < n && i < 40; i++) [found addObject:NSStringFromSelector(method_getName(list[i]))];
+    free(list);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Quality] source group %{public}@ has no name; methods %{public}@",
+           NSStringFromClass(object_getClass(g)), [found componentsJoinedByString:@","]);
+  });
+  return nil;
+}
+
+static BOOL twab_qualityInGroup(IVSQuality *q, NSString *group) {
+  if (!group.length) return YES;
+  NSArray *groups = [q respondsToSelector:@selector(sourceGroups)] ? q.sourceGroups : nil;
+  if (![groups isKindOfClass:NSArray.class] || !groups.count) return YES;
+  for (id g in groups) if ([twab_groupKey(g) isEqualToString:group]) return YES;
+  return NO;
+}
+
 static IVSQuality *twab_pickQuality(IVSPlayer *player, NSInteger wanted) {
-  NSString *group = player.sourceGroup;
+  NSString *group = [player respondsToSelector:@selector(sourceGroup)] ? twab_groupKey(player.sourceGroup) : nil;
   IVSQuality *best = nil, *lowest = nil;
   for (IVSQuality *q in player.qualities) {
     NSInteger lines = twab_qualityLines(q);
     if (lines <= 0) continue;
-    if (group.length && q.sourceGroups.count && ![q.sourceGroups containsObject:group]) continue;
+    if (!twab_qualityInGroup(q, group)) continue;
     NSInteger lowLines = twab_qualityLines(lowest);
     if (!lowest || lines < lowLines || (lines == lowLines && q.bitrate < lowest.bitrate)) lowest = q;
     if (lines > wanted) continue;

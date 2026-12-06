@@ -10,7 +10,9 @@
 > iOS developer.
 
 In the app, this shows up as **"TwitchMods"** — open it from the row in your
-account menu, where every feature below has its own on/off switch.
+account menu. Settings are split into pages (Ad Blocking, Chat, Playback,
+Past Broadcasts, Declutter and General), and every feature below has its own
+on/off switch.
 
 ---
 
@@ -38,13 +40,16 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
 
 ### Chat emotes
 - Shows **7TV**, **BetterTTV**, and **FrankerFaceZ** emotes right in chat, both
-  global and per-channel, animated ones included. A channel's own emote wins
-  over a global one with the same name, like the 7TV browser extension.
-- **Fast:** each channel's emote list is remembered between launches, and
-  emotes download in a small format, so they show up almost instantly even in
-  busy chats.
-- **Wide emotes at full size** — wide emotes keep their shape and show as tall
-  as normal ones, and the chat line makes room for them so nothing overlaps.
+  global and per-channel, animated ones included. When several have the same
+  name, chat picks the one the 7TV browser extension would (the channel's own
+  first, then 7TV, FFZ, BTTV), and Twitch's own emotes are never replaced.
+- **Fast:** each channel's emote list is remembered between launches, emotes
+  you've already seen load straight from your phone, and they download in a
+  small format, so they show up almost instantly even in busy chats and don't
+  reload when you switch back to the app.
+- **Wide emotes at full size** — wide emotes keep their shape, show as tall
+  and sharp as normal ones, and the chat line makes room for them so nothing
+  overlaps.
 - **Send them too:** type an emote's name, pick it from Twitch's own emote
   picker (third-party emotes get their own sections there), or use the **7TV**
   bar above the keyboard (or press and hold Twitch's emote button) for a
@@ -55,8 +60,8 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
   you're watching.
 
 ### Chat
-- **Emote Size** and **Chat Text Size** — make emotes and chat messages bigger
-  (Default, Large, Extra Large) without changing the rest of the app.
+- **Emote Size** and **Chat Text Size** — make emotes (Large) and chat
+  messages (Large, Extra Large) bigger without changing the rest of the app.
 - **Keep Deleted Messages** — see messages a moderator removed, with a note
   saying what happened, worded like Twitch's own.
 - **Auto-Claim Bonus Points** — collects the channel points bonus for you.
@@ -84,10 +89,10 @@ A modified Twitch iOS app that blocks ads and adds some handy extras.
   and more, instead of Twitch's default.
 - **Declutter** — hide the things you don't use: Stories, "From Channels You
   Follow", the leaderboard, Subscribe/Bits/Clip/Extensions buttons, the channel
-  bar, the "+" (Create) tab, and banners above chat (pinned messages, hype
-  trains, predictions, polls, sub goals, Drops).
-- Clearer settings — a short description under each option, grouped under
-  headings.
+  bar, the "+" (Create) tab, the shared chat banner, and banners above chat
+  (pinned messages, hype trains, predictions, polls, sub goals, Drops).
+- Clear settings — grouped into pages, with a short description under each
+  option.
 
 ### Extras
 - **Back up & restore** all your settings to a file (handy when you reinstall).

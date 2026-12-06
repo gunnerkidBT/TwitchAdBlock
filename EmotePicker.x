@@ -31,7 +31,7 @@ static NSCache<NSURL *, UIImage *> *twab_thumbCache(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         c = [NSCache new];
-        c.countLimit = 600;
+        c.countLimit = 1500;  // big 7TV sets pass 900; bytes are capped below
         // Animated thumbnails hold every frame; cap by decoded bytes too.
         c.totalCostLimit = 48 * 1024 * 1024;
     });
@@ -39,6 +39,73 @@ static NSCache<NSURL *, UIImage *> *twab_thumbCache(void) {
 }
 
 static const CGFloat TWAB_THUMB_MAX_PIXELS = 96;
+static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost);
+
+// Issue #29: reopening the picker on a big 7TV channel left some thumbnails
+// blank. Hundreds of loads started at once through the shared session (small
+// cache), a reused cell asked for the same URL again, and a failed or timed-out
+// load was never retried. Thumbnails now come from their own session with a
+// disk cache (reopening is a cache hit even after the memory cache is
+// emptied), one load per URL however many cells want it, and one retry.
+static NSURLSession *twab_thumbSession(void) {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *dir = [caches stringByAppendingPathComponent:@"TwitchAdBlock/picker_thumbs"];
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:4 * 1024 * 1024
+                                                     diskCapacity:150 * 1024 * 1024
+                                                     directoryURL:[NSURL fileURLWithPath:dir]];
+        cfg.requestCachePolicy = NSURLRequestReturnCacheDataElseLoad;  // CDN images never change
+        cfg.HTTPMaximumConnectionsPerHost = 6;
+        // Loads wait their turn for a connection; don't count that as a stall.
+        cfg.timeoutIntervalForRequest = 120;
+        session = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    return session;
+}
+
+static void twab_fetchThumb(NSURL *url, int attempt, void (^done)(UIImage *img)) {
+    [[twab_thumbSession() dataTaskWithURL:url
+                       completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 200;
+        NSUInteger cost = 0;
+        // ImageIO first (handles animated GIF); UIImage as a fallback for
+        // anything ImageIO can't open.
+        UIImage *img = (d.length && status < 400) ? (twab_decodeThumb(d, &cost) ?: [UIImage imageWithData:d]) : nil;
+        if (img) {
+            [twab_thumbCache() setObject:img forKey:url cost:cost];
+        } else if (attempt == 0 && status < 400) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ twab_fetchThumb(url, 1, done); });
+            return;
+        } else {
+            static int fails;
+            if (fails++ < 10)
+                os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] picker thumb failed: HTTP %ld %{public}@ %{public}@",
+                       (long)status, e.localizedDescription ?: @"", url.path);
+        }
+        done(img);
+    }] resume];
+}
+
+// Loads `url` once, however many cells ask meanwhile; `done` runs on main.
+static void twab_loadThumb(NSURL *url, void (^done)(UIImage *img)) {
+    static NSMutableDictionary<NSURL *, NSMutableArray *> *waiting;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ waiting = [NSMutableDictionary dictionary]; });
+    NSMutableArray *list = waiting[url];
+    if (list) { [list addObject:[done copy]]; return; }
+    waiting[url] = [NSMutableArray arrayWithObject:[done copy]];
+    twab_fetchThumb(url, 0, ^(UIImage *img) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray *callbacks = waiting[url];
+            [waiting removeObjectForKey:url];
+            if (img) for (void (^cb)(UIImage *) in callbacks) cb(img);
+        });
+    });
+}
 
 // Decode emote bytes into a thumbnail. Multi-frame images (GIF — what the CDNs
 // serve for animated emotes) become an animated UIImage, which UIImage's own
@@ -149,20 +216,11 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
         return;
     }
     __weak TWABEmoteCell *weakSelf = self;
-    [[NSURLSession.sharedSession dataTaskWithURL:url
-                              completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSUInteger cost = 0;
-        // ImageIO first (handles animated GIF); UIImage as a fallback for
-        // anything ImageIO can't open.
-        UIImage *img = d ? (twab_decodeThumb(d, &cost) ?: [UIImage imageWithData:d]) : nil;
-        if (!img) return;
-        [twab_thumbCache() setObject:img forKey:url cost:cost];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            TWABEmoteCell *cell = weakSelf;
-            // Cell may have been reused for another emote while loading.
-            if ([cell.imageURL isEqual:url]) cell.imageView.image = img;
-        });
-    }] resume];
+    twab_loadThumb(url, ^(UIImage *img) {
+        TWABEmoteCell *cell = weakSelf;
+        // Cell may have been reused for another emote while loading.
+        if ([cell.imageURL isEqual:url]) cell.imageView.image = img;
+    });
 }
 
 @end

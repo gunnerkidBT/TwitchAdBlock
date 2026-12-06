@@ -5,6 +5,83 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.31 — December 6, 2026
+
+**Settings in pages.** TwitchMods settings now open on a short list: Ad
+Blocking, Chat, Playback, Past Broadcasts, Declutter and General. Tap one to
+see its settings. Chat is grouped into Emotes, Messages
+and Channel Points, and Community Highlights has its own page under Declutter.
+
+**Crash opening some channels.** With Default Quality set, channels that
+stream in both landscape and portrait (like FoxieKT and F1NN5TER) crashed the
+app as soon as the stream opened. They open normally now.
+
+**Animated emotes in sync.** When the same animated 7TV, BTTV or FFZ emote is
+in chat several times, every copy now moves together, like on the website.
+
+**Emotes matched like 7TV.** When 7TV, FFZ and BTTV all have an emote with the
+same name, chat now picks the same one the 7TV extension does (the channel's
+own emotes first, then 7TV, FFZ, BTTV), instead of whichever loaded first.
+Twitch emotes in a message are never replaced. Emotes after an emoji such as
+❤️ or a flag no longer land in the wrong spot. Thanks to dragonplus8 for the
+groundwork.
+
+**Sharper wide emotes.** Wide 7TV, BTTV and FFZ emotes that don't move were
+blurry in chat. They now show at full resolution.
+
+**Emotes reloading after switching apps.** 7TV, BTTV and FFZ emotes in chat
+no longer blank out and load again one by one when you come back to Twitch.
+Emotes you've already seen now load straight from your phone.
+
+**Emotes on big channels load more reliably.** Channels with hundreds of 7TV,
+BTTV or FFZ emotes could leave many of them blank in chat and in the emote
+picker. They're now processed a few at a time instead of all at once. The emote
+picker also keeps its images between openings, so reopening it on a big channel
+no longer leaves blank spots.
+
+**Bigger emotes no longer cover names.** With a bigger Emote Size, wide emotes
+grew over the username in front of them. They now grow to the right, and
+the line leaves room for them, so text after an emote isn't covered either. Extra Large
+is gone from Emote Size because those emotes spilled over the lines around
+them; if you had it, you're now on Large.
+
+**Launch screen stuck on a blank Live tab.** With the launch screen set to
+Following, Twitch sometimes jumped back to Live right after opening, and Live
+stayed empty until you swiped. TwitchMods now switches back to your choice if
+that happens, unless you've already started using the app.
+
+**Shared chat banner.** With Hide Channel Bar on, the "Live and Sharing Chat
+With" banner covered pinned messages and the top of chat. Chat now starts below
+it. There's also a new switch, Settings → Declutter → Hide Shared Chat
+Banner, if you'd rather not see it (off by default).
+
+**Hype train stuck open.** With Hide Channel Bar on, an expanded hype train
+slid partly behind the video and couldn't be closed. It now stays fully in view
+while open.
+
+**Blank bar after gifted subs.** With Hide Sub Goal or Hide Leaderboard on, a
+batch of gifted subs could bring back an empty gap above chat. It now stays
+hidden.
+
+**Hide Channel Bar fixes.** Turning it off now puts everything back straight
+away, instead of on the next stream. Before, a sub goal banner could end up
+drawn over the chat messages. The channel points rewards could also draw over
+the chat when you scrolled them, mostly on smaller iPhones.
+
+**Hide Leaderboard covers sub campaigns.** During a sub campaign ("Sub for
+..." with gift badges), the campaign's top supporters showed in the leaderboard
+strip under the video even with Hide Leaderboard on. They're hidden now too.
+Hide Sub Goal now also hides the Partner Plus goal ("Help me earn points to
+reach Plus Level 2") shown in the same place.
+
+**Hide Bits works on more channels.** On some channels without channel points,
+the Bits button in the chat bar could stay visible, or come back after leaving
+and returning to the app.
+
+**Channel points button stays put.** With Hide Sub Goal on, the channel points
+button next to the chat box could show for a moment and then disappear until you
+left and came back to the app.
+
 ## v0.1.30 — December 3, 2026
 
 **Updated for Twitch 32.3.**

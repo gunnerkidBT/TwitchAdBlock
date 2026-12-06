@@ -1,4 +1,5 @@
 #import "TWABSettingsVC.h"
+#import <objc/runtime.h>
 #import "Config.h"
 #import "SettingsKeys.h"
 #import "ChannelPoints.h"
@@ -23,7 +24,6 @@ static NSDictionary<NSString *, NSArray *> *twab_pendingTracked(void) {
             @"ProxySwitch"                   : @[TWABKeyAdBlockProxyEnabled, @NO],
             @"CustomProxySwitch"             : @[TWABKeyAdBlockCustomProxyEnabled, @NO],
             @"EmotesSwitch"                  : @[TWABKeyEmotesEnabled, @NO],
-            @"HideChannelBarSwitch"          : @[TWABKeyHideChannelBar, @YES],
             @"HideLeaderboardSwitch"         : @[TWABKeyHideLeaderboard, @YES],
             @"HideCommunityHighlightsSwitch" : @[TWABKeyHideCommunityHighlights, @NO],
             @"HidePinnedMessagesSwitch"      : @[TWABKeyHidePinnedMessages, @NO],
@@ -89,7 +89,21 @@ extern void twab_reloadEmotes(void);
 // When set, this instance is the "Past Broadcasts" sub-screen: one section with
 // the three VOD-playback toggles, pushed from Home & Playback.
 @property (nonatomic, assign) BOOL vodPage;
+// Which sub-page this screen is (main list or one category).
+@property (nonatomic, assign) NSInteger page;
 @end
+
+typedef NS_ENUM(NSInteger, TWABSettingsPage) {
+    TWABPageMain = 0,
+    TWABPageAdBlock,
+    TWABPageChat,
+    TWABPagePlayback,
+    TWABPageDeclutter,
+    TWABPageGeneral,
+    TWABPageCommunity,
+};
+
+
 
 @implementation TWABSettingsVC
 
@@ -152,7 +166,7 @@ extern void twab_reloadEmotes(void);
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    if (!self.vodPage) self.title = @"TwitchMods";
+    if (!self.vodPage && self.page == TWABPageMain) self.title = @"TwitchMods";
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
     // Dragging the table dismisses the keyboard, which also fires
     // textFieldDidEndEditing — useful since plain taps on switches/cells
@@ -162,7 +176,11 @@ extern void twab_reloadEmotes(void);
     // (heightForRowAtIndexPath returns UITableViewAutomaticDimension for them).
     self.tableView.estimatedRowHeight = 60;
     self.tableView.estimatedSectionFooterHeight = 44;
-    if (self.proxyEnabled) [self refreshProxyStatus];
+    // Grouped tables put ~35 pt above the first section when there's no
+    // table header; an almost-zero one removes it so the first card sits
+    // right under the navigation bar, like Twitch's own settings.
+    self.tableView.tableHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, CGFLOAT_MIN)];
+    if (self.proxyEnabled && self.page == TWABPageAdBlock) [self refreshProxyStatus];
 }
 
 #pragma mark - UITableViewDataSource
@@ -177,6 +195,8 @@ extern void twab_reloadEmotes(void);
 //   6: Declutter: Feeds & Tabs
 //   7: Tools: export / import
 //   8: version footer (no rows)
+//   9: Community Highlights switch + its sub-options (own page)
+// Pages show these via pageLayout (Chat, Playback and General pick rows).
 
 static NSArray<NSNumber *> *twab_qualityOptions(BOOL cellular) {
     NSArray *fixed = @[@(TWABQualitySource), @1080, @720, @480, @360, @160];
@@ -222,11 +242,15 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 #define TWAB_LAUNCH_OPT_COUNT (sizeof(kLaunchOpts) / sizeof(kLaunchOpts[0]))
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return self.vodPage ? 1 : 9;
+    return (NSInteger)[self pageLayout].count;
 }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)shownSection {
+    NSInteger section = [self logicalSection:shownSection];
     if (self.vodPage) return 3;  // unmute, sub-only, recover
+    NSArray *pick = [self pageLayout][shownSection][@"rows"];
+    if (pick) return (NSInteger)pick.count;
+    if (self.page == TWABPageMain && section == 0) return 6;  // category rows
     switch (section) {
         case 0: return 2;  // ad block toggle + block tracking
         case 1:
@@ -236,10 +260,11 @@ static const TWABLaunchOpt kLaunchOpts[] = {
             // + "Add proxy" row) + status + whitelist
             return self.customProxyEnabled ? (3 + (NSInteger)self.proxies.count + 2) : 4;
         case 2: return [self chatRowCount];
-        case 3: return 6;  // launch, watch-limit, stream rewind, quality, cellular quality, Past Broadcasts (sub-screen)
+        case 3: return 7;  // launch, watch-limit, stream rewind, quality, cellular quality, fix age gate, Past Broadcasts (sub-screen)
         case 4:
         case 5:
-        case 6: return (NSInteger)[self declutterRowsForSection:section].count;
+        case 6:
+        case 9: return (NSInteger)[self declutterRowsForSection:section].count;
         case 7: return 2;  // Tools: export, import
         case 8: return 0;  // version footer only
         default: return 0;
@@ -249,7 +274,23 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 // Category title above each section. Proxy header is suppressed when ad block
 // is off (the section collapses to 0 rows, so a lone header would float).
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    NSArray *layout = [self pageLayout];
+    if (section < 0 || section >= (NSInteger)layout.count) return nil;
+    id title = layout[section][@"title"];
+    if (title) return title == [NSNull null] ? nil : title;
+    return [self headerTitleForLogicalSection:[self logicalSection:section]];
+}
+
+- (NSString *)headerTitleForLogicalSection:(NSInteger)section {
     if (self.vodPage) return LOC(@"settings.section.pastvods", @"Past Broadcasts");
+    if ([self isSectionHidden:section]) return nil;
+    // The page title already names a single-category page.
+    if (section == 0 || section == 2 || section == 3) return nil;
+    if (self.page == TWABPageDeclutter) {
+        if (section == 4) return LOC(@"settings.section.declutter.stream.short", @"Stream");
+        if (section == 5) return LOC(@"settings.section.chat", @"Chat");
+        if (section == 6) return LOC(@"settings.section.declutter.feeds.short", @"Feeds & Tabs");
+    }
     switch (section) {
         case 0: return LOC(@"settings.section.adblock", @"Ad Blocking");
         case 1: return self.adblockEnabled ? LOC(@"settings.section.proxy", @"Proxy") : nil;
@@ -261,6 +302,170 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case 7: return LOC(@"settings.section.tools", @"Tools");
         default: return nil;  // section 8 = version footer only
     }
+}
+
+#pragma mark - Sub-pages
+
+// Code works in logical sections (0-9, see layout above) with their own row
+// numbers. Each page lists which of them it shows, in order; an entry can
+// pick some rows of a section (rows) and give it its own header (title,
+// NSNull = none), so one logical section can be split across groups/pages.
+- (NSArray<NSDictionary *> *)pageLayout {
+    NSNull *none = [NSNull null];
+    if (self.vodPage) return @[@{@"s": @0, @"title": none}];
+    switch (self.page) {
+        case TWABPageAdBlock:
+            return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
+        case TWABPageChat:
+            return @[@{@"s": @2, @"rows": @[@1, @3, @5], @"title": LOC(@"settings.section.emotes", @"Emotes")},
+                     @{@"s": @2, @"rows": @[@4, @2], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")}];
+        case TWABPagePlayback:
+            return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1], @"title": none}];
+        case TWABPageGeneral:
+            return @[@{@"s": @3, @"rows": @[@0, @5], @"title": none}];
+        case TWABPageDeclutter:
+            return @[@{@"s": @4}, @{@"s": @5}, @{@"s": @6}];
+        case TWABPageCommunity:
+            return @[@{@"s": @9, @"title": none}];
+        default:
+            return @[@{@"s": @0, @"title": none}, @{@"s": @7, @"title": none}, @{@"s": @8}];
+    }
+}
+
+- (BOOL)isSectionHidden:(NSInteger)section {
+    for (NSDictionary *e in [self pageLayout]) if ([e[@"s"] integerValue] == section) return NO;
+    return YES;
+}
+
+// Table section on screen -> logical section.
+- (NSInteger)logicalSection:(NSInteger)shown {
+    NSArray *layout = [self pageLayout];
+    return shown >= 0 && shown < (NSInteger)layout.count ? [layout[shown][@"s"] integerValue] : -1;
+}
+
+// Row on screen -> logical section + row.
+- (NSIndexPath *)logicalPath:(NSIndexPath *)shown {
+    NSArray *layout = [self pageLayout];
+    if (shown.section >= (NSInteger)layout.count) return [NSIndexPath indexPathForRow:-1 inSection:-1];
+    NSDictionary *e = layout[shown.section];
+    NSArray *rows = e[@"rows"];
+    NSInteger row = rows && shown.row < (NSInteger)rows.count ? [rows[shown.row] integerValue] : shown.row;
+    return [NSIndexPath indexPathForRow:row inSection:[e[@"s"] integerValue]];
+}
+
+// Logical section -> the table sections showing it (empty when none do).
+- (NSIndexSet *)sectionSet:(NSInteger)logical {
+    NSMutableIndexSet *set = [NSMutableIndexSet indexSet];
+    NSArray *layout = [self pageLayout];
+    for (NSUInteger i = 0; i < layout.count; i++)
+        if ([layout[i][@"s"] integerValue] == logical) [set addIndex:i];
+    return set;
+}
+
+// Logical row -> where it is on screen, or nil when this page doesn't show it.
+- (NSIndexPath *)pathForRow:(NSInteger)row section:(NSInteger)logical {
+    NSArray *layout = [self pageLayout];
+    for (NSUInteger i = 0; i < layout.count; i++) {
+        if ([layout[i][@"s"] integerValue] != logical) continue;
+        NSArray *rows = layout[i][@"rows"];
+        if (!rows) return [NSIndexPath indexPathForRow:row inSection:i];
+        NSUInteger r = [rows indexOfObject:@(row)];
+        if (r != NSNotFound) return [NSIndexPath indexPathForRow:r inSection:i];
+    }
+    return nil;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    // Untitled groups still get a small gap so cards don't touch.
+    if (![self tableView:tableView titleForHeaderInSection:section].length) return section == 0 ? 8 : 18;
+    // A titled first group: just the title's height, no extra space above it
+    // (the system header adds ~20 pt there).
+    if (section == 0) return 34;
+    return UITableViewAutomaticDimension;
+}
+
+// A row that opens a sub-page: icon, title, gray description, arrow.
+- (UITableViewCell *)navCellWithTitle:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"NavCell"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                             reuseIdentifier:@"NavCell"];
+    UIImage *icon = symbol ? [UIImage systemImageNamed:symbol] : nil;
+    UIColor *tint = [UIColor colorWithRed:0.57 green:0.27 blue:1.0 alpha:1.0];
+    if ([cell respondsToSelector:@selector(defaultContentConfiguration)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+        cfg.text = title;
+        cfg.secondaryText = subtitle;
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.font = [UIFont systemFontOfSize:12];
+        cfg.textToSecondaryTextVerticalPadding = 2;
+        cfg.image = icon;
+        cfg.imageProperties.tintColor = tint;
+        [cell setContentConfiguration:cfg];
+#pragma clang diagnostic pop
+    } else {
+        cell.textLabel.text = title;
+        cell.detailTextLabel.text = subtitle;
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor grayColor];
+        cell.imageView.image = icon;
+        cell.imageView.tintColor = tint;
+    }
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+static NSString *twab_categoryTitle(NSInteger row) {
+    switch (row) {
+        case 0: return LOC(@"settings.section.adblock", @"Ad Blocking");
+        case 1: return LOC(@"settings.section.chat", @"Chat");
+        case 2: return LOC(@"settings.section.playback", @"Playback");
+        case 3: return LOC(@"settings.section.pastvods", @"Past Broadcasts");
+        case 4: return LOC(@"settings.section.declutter", @"Declutter");
+        default: return LOC(@"settings.section.general", @"General");
+    }
+}
+
+static NSString *twab_categoryDesc(NSInteger row) {
+    switch (row) {
+        case 0: return LOC(@"settings.page.adblock.desc", @"Block ads and tracking, and route streams through a proxy.");
+        case 1: return LOC(@"settings.page.chat.desc", @"7TV, BetterTTV & FrankerFaceZ emotes, chat sizes, deleted messages and bonus points.");
+        case 2: return LOC(@"settings.page.playback.desc", @"Default quality, Stream Rewind and the Live feed.");
+        case 3: return LOC(@"settings.pastvods.desc", @"Unmute muted music, watch sub-only VODs, and recover unlisted and deleted ones.");
+        case 4: return LOC(@"settings.page.declutter.desc", @"Hide buttons, banners and shelves you don't use.");
+        default: return LOC(@"settings.page.general.desc", @"Launch screen and the age verification fix.");
+    }
+}
+
+// Same look as the page rows, for rows that do something right away
+// (export, import, reload): no arrow.
+- (UITableViewCell *)iconActionCellWithTitle:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol {
+    UITableViewCell *cell = [self navCellWithTitle:title subtitle:subtitle symbol:symbol];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (UITableViewCell *)categoryCellForRow:(NSInteger)row {
+    static const char *symbols[] = {"shield.lefthalf.filled", "bubble.left.and.bubble.right",
+                                    "play.rectangle", "clock.arrow.circlepath", "eye.slash", "gearshape"};
+    return [self navCellWithTitle:twab_categoryTitle(row) subtitle:twab_categoryDesc(row)
+                           symbol:@(symbols[row >= 0 && row < 6 ? row : 5])];
+}
+
+- (UITableViewCell *)communityLinkCell {
+    return [self navCellWithTitle:LOC(@"settings.hidecommunity.short", @"Community Highlights")
+                         subtitle:LOC(@"settings.page.community.desc",
+                                      @"Pinned messages, hype trains, predictions, polls, sub goals and drops above chat.")
+                           symbol:nil];
+}
+
+- (void)pushPage:(NSInteger)page title:(NSString *)title {
+    TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
+    vc.page = page;
+    vc.title = title;
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
 // Current launch-tab + sub-tab choice (-1 = absent).
@@ -295,8 +500,10 @@ static const TWABLaunchOpt kLaunchOpts[] = {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
-         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+         cellForRowAtIndexPath:(NSIndexPath *)shownPath {
+    NSIndexPath *indexPath = [self logicalPath:shownPath];
     if (self.vodPage) return [self vodFeatureCell:indexPath.row];
+    if (self.page == TWABPageMain && indexPath.section == 0) return [self categoryCellForRow:indexPath.row];
     switch (indexPath.section) {
         case 0:
             if (indexPath.row == 1)
@@ -364,14 +571,21 @@ static const TWABLaunchOpt kLaunchOpts[] = {
                                      identifier:@"KeepDeletedSwitch"];
             if (indexPath.row == 3) return [self emoteSizeCell];
             if (indexPath.row == 4) return [self textSizeCell];
-            return [self actionCellWithTitle:LOC(@"settings.emotes.reload", @"Reload Emotes")
+            return [self iconActionCellWithTitle:LOC(@"settings.emotes.reload", @"Reload Emotes")
                                     subtitle:LOC(@"settings.emotes.reload.desc",
                                                  @"Clear the cache and re-fetch all emote sets.")
-                                 destructive:NO disclosure:NO identifier:@"ReloadEmotesCell"];
+                                      symbol:@"arrow.clockwise"];
         case 3:
             if (indexPath.row == 0) return [self launchScreenDropdownCell];
             if (indexPath.row == 3 || indexPath.row == 4) return [self qualityMenuCellForCellular:indexPath.row == 4];
             if (indexPath.row == 5)
+                return [self switchCellWithTitle:LOC(@"settings.fixagegate.title", @"Fix Stuck Age Verification")
+                                        subtitle:LOC(@"settings.fixagegate.desc",
+                                                     @"Get past Twitch's \"Verify your age\" screen when it won't accept your shared age range and keeps reappearing.")
+                                             on:[tweakDefaults boolForKey:TWABKeyFixAgeGate]
+                                         action:@selector(fixAgeGateSwitchChanged:)
+                                     identifier:@"FixAgeGateSwitch"];
+            if (indexPath.row == 6)
                 return [self actionCellWithTitle:LOC(@"settings.pastvods.title", @"Past Broadcasts (VODs)")
                                         subtitle:LOC(@"settings.pastvods.desc",
                                                      @"Unmute muted music, watch sub-only VODs, and recover unlisted and deleted ones.")
@@ -393,17 +607,18 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case 4:
         case 5:
         case 6:
+        case 9:
             return [self declutterCellNamed:[self declutterRowsForSection:indexPath.section][indexPath.row]];
         case 7:
             if (indexPath.row == 0)
-                return [self actionCellWithTitle:LOC(@"settings.tools.export", @"Export Settings")
-                                        subtitle:LOC(@"settings.tools.export.desc",
+                return [self iconActionCellWithTitle:LOC(@"settings.tools.export", @"Export Settings")
+                                    subtitle:LOC(@"settings.tools.export.desc",
                                                      @"Share your toggles and proxy list as JSON.")
-                                     destructive:NO disclosure:NO identifier:@"ExportCell"];
-            return [self actionCellWithTitle:LOC(@"settings.tools.import", @"Import Settings")
+                                      symbol:@"square.and.arrow.up"];
+            return [self iconActionCellWithTitle:LOC(@"settings.tools.import", @"Import Settings")
                                     subtitle:LOC(@"settings.tools.import.desc",
                                                  @"Select a previously exported JSON file.")
-                                 destructive:NO disclosure:NO identifier:@"ImportCell"];
+                                      symbol:@"square.and.arrow.down"];
         default: break;
     }
     return [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
@@ -547,7 +762,8 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
     else         [tweakDefaults setInteger:tab forKey:TWABKeyLaunchTab];
     if (sub < 0) [tweakDefaults removeObjectForKey:TWABKeyLaunchSubTab];
     else         [tweakDefaults setInteger:sub forKey:TWABKeyLaunchSubTab];
-    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:0 inSection:3]]
+    NSIndexPath *launchPath = [self pathForRow:0 section:3];
+    if (launchPath) [self.tableView reloadRowsAtIndexPaths:@[launchPath]
                           withRowAnimation:UITableViewRowAnimationNone];
 }
 
@@ -613,9 +829,29 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
 }
 #pragma clang diagnostic pop
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!self.vodPage && indexPath.section == 3 && indexPath.row == 5) {
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)shownPath {
+    [tableView deselectRowAtIndexPath:shownPath animated:YES];
+    NSIndexPath *indexPath = [self logicalPath:shownPath];
+    if (!self.vodPage && self.page == TWABPageMain && indexPath.section == 0) {
+        static const NSInteger pages[] = {TWABPageAdBlock, TWABPageChat, TWABPagePlayback, -1,
+                                          TWABPageDeclutter, TWABPageGeneral};
+        NSInteger row = MIN(MAX(indexPath.row, 0), 5);
+        if (pages[row] < 0) {
+            TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
+            vc.vodPage = YES;
+            vc.title = twab_categoryTitle(row);
+            [self.navigationController pushViewController:vc animated:YES];
+        } else {
+            [self pushPage:pages[row] title:twab_categoryTitle(row)];
+        }
+        return;
+    }
+    if (indexPath.section == 5 &&
+        [[self declutterRowsForSection:5][indexPath.row] isEqualToString:@"communitylink"]) {
+        [self pushPage:TWABPageCommunity title:LOC(@"settings.hidecommunity.short", @"Community Highlights")];
+        return;
+    }
+    if (!self.vodPage && indexPath.section == 3 && indexPath.row == 6) {
         TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
         vc.vodPage = YES;
         vc.title = LOC(@"settings.pastvods.title", @"Past Broadcasts (VODs)");
@@ -629,7 +865,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
     }
     if (indexPath.section == 1 && self.adblockEnabled && self.proxyEnabled &&
         !self.customProxyEnabled && indexPath.row == [self statusRowIndex]) {
-        [self presentDefaultProxyPicker:[tableView cellForRowAtIndexPath:indexPath]];
+        [self presentDefaultProxyPicker:[tableView cellForRowAtIndexPath:shownPath]];
         return;
     }
     if (indexPath.section == 1 && self.adblockEnabled && self.proxyEnabled &&
@@ -647,11 +883,11 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         if (indexPath.row == 4) { [self stepScaleForKey:TWABKeyChatTextScale]; return; }
     }
     if (indexPath.section == 2 && indexPath.row == [self chatRowCount] - 1) {
-        [self reloadEmotesTapped:[tableView cellForRowAtIndexPath:indexPath]];
+        [self reloadEmotesTapped:[tableView cellForRowAtIndexPath:shownPath]];
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
-        [self presentLaunchScreenPicker:[tableView cellForRowAtIndexPath:indexPath]];
+        [self presentLaunchScreenPicker:[tableView cellForRowAtIndexPath:shownPath]];
         return;
     }
     if (indexPath.section == 3 && (indexPath.row == 3 || indexPath.row == 4)) {
@@ -662,12 +898,12 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         NSUInteger i = [options indexOfObject:@([tweakDefaults integerForKey:key])];
         i = i == NSNotFound ? 0 : (i + 1) % options.count;
         [tweakDefaults setInteger:[options[i] integerValue] forKey:key];
-        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        [tableView reloadRowsAtIndexPaths:@[shownPath] withRowAnimation:UITableViewRowAnimationNone];
         return;
     }
     if (indexPath.section == 7) {
         if (indexPath.row == 0)
-            [self exportSettings:[tableView cellForRowAtIndexPath:indexPath]];
+            [self exportSettings:[tableView cellForRowAtIndexPath:shownPath]];
         else
             [self importSettings];
     }
@@ -677,7 +913,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
 // index via proxyIndexForRow:.
 - (BOOL)tableView:(UITableView *)tableView
     canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section != 1 || !self.customProxyEnabled) return NO;
+    if ([self logicalSection:indexPath.section] != 1 || !self.customProxyEnabled) return NO;
     return [self proxyIndexForRow:indexPath.row] >= 0;
 }
 
@@ -689,7 +925,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
     if (idx < 0 || idx >= (NSInteger)self.proxies.count) return;
     [self.proxies removeObjectAtIndex:idx];
     [self saveProxiesToDefaults];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+    [self.tableView reloadSections:[self sectionSet:1]
                   withRowAnimation:UITableViewRowAnimationAutomatic];
     if (self.proxyEnabled) [self refreshProxyStatus];
 }
@@ -713,7 +949,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
             else         [tweakDefaults setInteger:tab forKey:TWABKeyLaunchTab];
             if (sub < 0) [tweakDefaults removeObjectForKey:TWABKeyLaunchSubTab];
             else         [tweakDefaults setInteger:sub forKey:TWABKeyLaunchSubTab];
-            [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+            [weakSelf.tableView reloadSections:[self sectionSet:3]
                               withRowAnimation:UITableViewRowAnimationNone];
         }]];
     }
@@ -1263,10 +1499,10 @@ static BOOL twab_hasDeferredMenus(void) {
     [self.proxies exchangeObjectAtIndex:idx withObjectAtIndex:to];
     [self saveProxiesToDefaults];
     [self.tableView performBatchUpdates:^{
-        [self.tableView moveRowAtIndexPath:[NSIndexPath indexPathForRow:2 + idx inSection:1]
-                               toIndexPath:[NSIndexPath indexPathForRow:2 + to inSection:1]];
+        [self.tableView moveRowAtIndexPath:[self pathForRow:2 + idx section:1]
+                               toIndexPath:[self pathForRow:2 + to section:1]];
     } completion:^(BOOL _) {
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+        [self.tableView reloadSections:[self sectionSet:1]
                       withRowAnimation:UITableViewRowAnimationNone];
     }];
 }
@@ -1275,7 +1511,7 @@ static BOOL twab_hasDeferredMenus(void) {
     if (idx < 0 || idx >= (NSInteger)self.proxies.count) return;
     [self.proxies removeObjectAtIndex:idx];
     [self saveProxiesToDefaults];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+    [self.tableView reloadSections:[self sectionSet:1]
                   withRowAnimation:UITableViewRowAnimationAutomatic];
     [self refreshProxyStatus];
 }
@@ -1329,7 +1565,7 @@ static BOOL twab_hasDeferredMenus(void) {
         if (adding) [self.proxies addObject:value];
         else if (idx < (NSInteger)self.proxies.count) self.proxies[idx] = value;
         [self saveProxiesToDefaults];
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+        [self.tableView reloadSections:[self sectionSet:1]
                       withRowAnimation:UITableViewRowAnimationAutomatic];
         [self refreshProxyStatus];
     }]];
@@ -1340,7 +1576,8 @@ static BOOL twab_hasDeferredMenus(void) {
 #pragma mark - UITableViewDelegate (footers)
 
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
-    if (section == 8) {
+    section = [self logicalSection:section];
+    if (section == 8 && ![self isSectionHidden:section]) {
         UIView *wrap = [[UIView alloc] init];
 
         UIButton *kofi = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1376,6 +1613,8 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    section = [self logicalSection:section];
+    if ([self isSectionHidden:section]) return nil;
     if (self.vodPage)
         return LOC(@"settings.pastvods.footer",
                    @"Experimental. These work only while the video is still on Twitch's "
@@ -1393,10 +1632,12 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    section = [self logicalSection:section];
     // Collapse footers for sections that no longer have one (their
     // descriptions moved to per-row subtitles), otherwise grouped style
     // leaves an empty gap. Section 8 = version, section 4 = where the stream
     // buttons go with the channel bar hidden, section 1 = proxy mechanics.
+    if ([self isSectionHidden:section]) return CGFLOAT_MIN;
     BOOL hasFooter = self.vodPage || (section == 8) || (section == 4) ||
         (section == 1 && self.adblockEnabled && self.proxyEnabled && self.customProxyEnabled);
     return hasFooter ? UITableViewAutomaticDimension : CGFLOAT_MIN;
@@ -1415,7 +1656,7 @@ static BOOL twab_hasDeferredMenus(void) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyAdBlockEnabled];
     self.adblockEnabled = sw.on;
     // Section 1 holds the proxy rows — its visibility tracks the ad-block toggle.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+    [self.tableView reloadSections:[self sectionSet:1]
                   withRowAnimation:UITableViewRowAnimationFade];
 }
 
@@ -1428,7 +1669,7 @@ static BOOL twab_hasDeferredMenus(void) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyAdBlockProxyEnabled];
     self.proxyEnabled = sw.on;
     self.proxyStatus = TWABProxyStatusUnknown;
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+    [self.tableView reloadSections:[self sectionSet:1]
                   withRowAnimation:UITableViewRowAnimationFade];
     if (sw.on) [self refreshProxyStatus];
 }
@@ -1445,8 +1686,9 @@ static BOOL twab_hasDeferredMenus(void) {
 - (NSArray<NSString *> *)declutterRowsForSection:(NSInteger)section {
     switch (section) {
         case 4: return @[@"channelbar", @"subscribe", @"extensions", @"leaderboard", @"clip"];
-        case 5: {
-            NSMutableArray *rows = [@[@"bits", @"picker", @"community"] mutableCopy];
+        case 5: return @[@"bits", @"sharedchat", @"picker", @"communitylink"];
+        case 9: {
+            NSMutableArray *rows = [@[@"community"] mutableCopy];
             if ([tweakDefaults boolForKey:TWABKeyHideCommunityHighlights])
                 [rows addObjectsFromArray:@[@"pinned", @"hypetrains", @"predictions", @"polls", @"subgoal", @"drops"]];
             return rows;
@@ -1457,6 +1699,7 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 - (UITableViewCell *)declutterCellNamed:(NSString *)name {
+    if ([name isEqualToString:@"communitylink"]) return [self communityLinkCell];
     if ([name isEqualToString:@"channelbar"])
         return [self switchCellWithTitle:LOC(@"settings.hidechannelbar.title", @"Hide Channel Bar") subtitle:LOC(@"settings.hidechannelbar.desc", @"Remove the bar under the video so chat gets the space. Tap the video to see the channel info and buttons.") on:[tweakDefaults boolForKey:TWABKeyHideChannelBar] action:@selector(hideChannelBarSwitchChanged:) identifier:@"HideChannelBarSwitch"];
     if ([name isEqualToString:@"subscribe"])
@@ -1469,6 +1712,8 @@ static BOOL twab_hasDeferredMenus(void) {
         return [self switchCellWithTitle:LOC(@"settings.hideclipbutton.title", @"Hide Clip Button") subtitle:LOC(@"settings.hideclipbutton.desc", @"Remove the clip button from the player controls.") on:[tweakDefaults boolForKey:TWABKeyHideClipButton] action:@selector(hideClipButtonSwitchChanged:) identifier:@"HideClipButtonSwitch"];
     if ([name isEqualToString:@"bits"])
         return [self switchCellWithTitle:LOC(@"settings.hidebits.title", @"Hide Bits Button") subtitle:LOC(@"settings.hidebits.desc", @"Remove the cheering button from the chat box.") on:[tweakDefaults boolForKey:TWABKeyHideBits] action:@selector(hideBitsSwitchChanged:) identifier:@"HideBitsSwitch"];
+    if ([name isEqualToString:@"sharedchat"])
+        return [self switchCellWithTitle:LOC(@"settings.hidesharedchat.title", @"Hide Shared Chat Banner") subtitle:LOC(@"settings.hidesharedchat.desc", @"Remove the \"Live and Sharing Chat With\" banner above chat. Chat is still shared; messages from other channels keep their channel icon.") on:[tweakDefaults boolForKey:TWABKeyHideSharedChatBanner] action:@selector(hideSharedChatSwitchChanged:) identifier:@"HideSharedChatSwitch"];
     if ([name isEqualToString:@"picker"])
         return [self switchCellWithTitle:LOC(@"settings.hidepickerbutton.title", @"Hide 7TV Bar") subtitle:LOC(@"settings.hidepickerbutton.desc", @"Remove the 7TV bar above the keyboard when you type in chat (a 7TV button in older chat). Press and hold Twitch's emote button to open the 7TV picker instead.") on:[tweakDefaults boolForKey:TWABKeyHidePickerButton] action:@selector(hidePickerButtonSwitchChanged:) identifier:@"HidePickerButtonSwitch"];
     if ([name isEqualToString:@"community"])
@@ -1502,6 +1747,10 @@ static BOOL twab_hasDeferredMenus(void) {
 
 - (void)streamRewindSwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyStreamRewind];
+}
+
+- (void)fixAgeGateSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyFixAgeGate];
 }
 
 - (void)unmuteVODsSwitchChanged:(UISwitch *)sw {
@@ -1569,6 +1818,11 @@ static BOOL twab_hasDeferredMenus(void) {
     twab_applySettingsLive();
 }
 
+- (void)hideSharedChatSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyHideSharedChatBanner];
+    twab_applySettingsLive();
+}
+
 - (void)hideSubGoalSwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyHideSubGoal];
 }
@@ -1590,7 +1844,7 @@ static BOOL twab_hasDeferredMenus(void) {
         if (![tweakDefaults objectForKey:TWABKeyHideDrops])
             [tweakDefaults setBool:YES forKey:TWABKeyHideDrops];
     }
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:5]
+    [self.tableView reloadSections:[self sectionSet:9]
                   withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
@@ -1673,7 +1927,7 @@ static BOOL twab_hasDeferredMenus(void) {
                                             handler:^(__kindof UIAction *_) {
                 [tweakDefaults setInteger:value forKey:key];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                    [weakSelf.tableView reloadSections:[self sectionSet:3]
                                       withRowAnimation:UITableViewRowAnimationNone];
                 });
             }];
@@ -1690,6 +1944,10 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
+// Emote Size stops at Large: Extra Large emotes spilled over the lines around them.
+static NSInteger twab_scaleOptionCount(NSString *key) {
+    return [key isEqualToString:TWABKeyChatEmoteScale] ? 2 : 3;
+}
 
 // Emote Size / Chat Text Size: a menu row like Launch Screen.
 - (UITableViewCell *)scaleMenuCellWithTitle:(NSString *)title subtitle:(NSString *)subtitle
@@ -1700,8 +1958,10 @@ static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
     [self twab_styleCell:cell title:title subtitle:subtitle color:nil titleColor:nil];
+    NSInteger count = twab_scaleOptionCount(key);
     NSInteger current = [tweakDefaults integerForKey:key];
-    if (current < 0 || current > 2) current = 0;
+    if (current < 0) current = 0;
+    if (current >= count) current = count - 1;
     id menu = nil;
     if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
 #pragma clang diagnostic push
@@ -1709,14 +1969,14 @@ static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
         NSArray *symbols = @[@"textformat.size.smaller", @"textformat.size", @"textformat.size.larger"];
         NSMutableArray *items = [NSMutableArray array];
         __weak typeof(self) weakSelf = self;
-        for (NSInteger i = 0; i < 3; i++) {
+        for (NSInteger i = 0; i < count; i++) {
             UIAction *a = [UIAction actionWithTitle:[NSString stringWithUTF8String:kChatScaleTitles[i]]
                                               image:[UIImage systemImageNamed:symbols[i]]
                                          identifier:nil
                                             handler:^(__kindof UIAction *_) {
                 [tweakDefaults setInteger:i forKey:key];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                    [weakSelf.tableView reloadSections:[self sectionSet:2]
                                       withRowAnimation:UITableViewRowAnimationNone];
                 });
             }];
@@ -1744,9 +2004,10 @@ static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
 
 // iOS 13 (no menus): tapping the row steps to the next size.
 - (void)stepScaleForKey:(NSString *)key {
-    NSInteger next = ([tweakDefaults integerForKey:key] + 1) % 3;
+    NSInteger count = twab_scaleOptionCount(key);
+    NSInteger next = (MIN([tweakDefaults integerForKey:key], count - 1) + 1) % count;
     [tweakDefaults setInteger:next forKey:key];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+    [self.tableView reloadSections:[self sectionSet:2]
                   withRowAnimation:UITableViewRowAnimationNone];
 }
 
@@ -1763,7 +2024,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
               TWABKeyKeepDeletedMessages,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
-              TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits,
+              TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,
               TWABKeyHideCommunityHighlights,
               TWABKeyHidePinnedMessages, TWABKeyHideHypeTrains,
@@ -1776,7 +2037,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyPreferredProxy,
               TWABKeyBlockTracking,
               TWABKeyStreamRewind,
-              TWABKeyDefaultQuality, TWABKeyDefaultQualityCellular,
+              TWABKeyDefaultQuality, TWABKeyDefaultQualityCellular, TWABKeyFixAgeGate,
               TWABKeySubOnlyVODs, TWABKeyUnmuteVODs, TWABKeyRecoverVODs ];
 }
 
@@ -1924,7 +2185,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyAdBlockCustomProxyEnabled];
     self.customProxyEnabled = sw.on;
     self.proxyStatus = TWABProxyStatusUnknown;
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+    [self.tableView reloadSections:[self sectionSet:1]
                   withRowAnimation:UITableViewRowAnimationFade];
     [self refreshProxyStatus];
 }
@@ -1953,8 +2214,8 @@ static NSArray<NSString *> *twab_exportKeys(void) {
 }
 
 - (void)reloadStatusRow {
-    if (!self.adblockEnabled || !self.proxyEnabled) return;
-    NSIndexPath *path = [NSIndexPath indexPathForRow:[self statusRowIndex] inSection:1];
+    if (!self.adblockEnabled || !self.proxyEnabled || [self isSectionHidden:1]) return;
+    NSIndexPath *path = [self pathForRow:[self statusRowIndex] section:1];
     UITableViewCell *visible = [self.tableView cellForRowAtIndexPath:path];
     if (!self.customProxyEnabled && [visible.reuseIdentifier isEqualToString:@"DefaultProxyMenuCell"]) {
         twab_inPlaceProxyCell = visible;
@@ -1964,7 +2225,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
     }
     if (self.customProxyEnabled) {
         for (NSIndexPath *ip in self.tableView.indexPathsForVisibleRows) {
-            if (ip.section != 1) continue;
+            if ([self logicalSection:ip.section] != 1) continue;
             NSInteger idx = [self proxyIndexForRow:ip.row];
             UITableViewCell *c = [self.tableView cellForRowAtIndexPath:ip];
             if (idx >= 0 && [c.reuseIdentifier isEqualToString:@"ProxyMenuRowCell"])
@@ -2030,7 +2291,7 @@ static NSArray<NSString *> *twab_cleanChannelList(NSString *raw) {
             [tweakDefaults setObject:[names componentsJoinedByString:@", "] forKey:TWABKeyProxyWhitelist];
         else
             [tweakDefaults removeObjectForKey:TWABKeyProxyWhitelist];
-        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+        [weakSelf.tableView reloadSections:[self sectionSet:1]
                           withRowAnimation:UITableViewRowAnimationNone];
     }]];
     alert.preferredAction = alert.actions.lastObject;

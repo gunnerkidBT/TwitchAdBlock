@@ -60,6 +60,7 @@ extern NSURLRequest *twab_subVodRewriteRequest(NSURLRequest *request);
 extern BOOL twab_isPlaylistHost(NSString *host);
 extern BOOL twab_isMasterPlaylistHost(NSString *host);
 extern BOOL twab_isExternalPlayback(void);
+extern NSURL *twab_emoteLocalFileURL(NSURL *url);  // Tweak.x
 extern void twab_emoteNetStart(NSURL *url);  // Tweak.x diagnostics  // Cast/AirPlay — skip proxy rewrite
 
 extern NSUserDefaults *tweakDefaults;
@@ -94,6 +95,16 @@ static NSMutableDictionary<NSString *, NSDictionary *> *twab_byWord(void) {
 // different emotes.
 static NSString *twab_wordKey(NSString *roomKey, NSString *word) {
     return [NSString stringWithFormat:@"%@%@", roomKey, word];
+}
+
+// Same-name emotes in one scope (channel or global), like the 7TV extension:
+// 7TV over FFZ over BTTV. Channel always beats global (the lookup tries the
+// channel first). Before, whichever provider's download finished first won.
+static int twab_providerRank(NSString *provider) {
+    if ([provider isEqualToString:@"7tv"]) return 3;
+    if ([provider isEqualToString:@"ffz"]) return 2;
+    if ([provider isEqualToString:@"bttv"]) return 1;
+    return 0;
 }
 
 static NSMutableDictionary<NSString *, NSDictionary *> *twab_byFakeId(void) {
@@ -352,9 +363,8 @@ static void twab_prefetchThumb(NSString *provider, NSString *realId, BOOL animat
 }
 
 // Register an emote word -> (provider, realId, animated, room). Allocates a
-// synthetic id and updates all indexes atomically. First write wins per
-// word; later writes with the same word are silently dropped, even from
-// a different room. `room` of nil means "global" — never evicted. The
+// synthetic id and updates all indexes atomically. Per room, a name already
+// held by a higher-ranked provider (twab_providerRank) keeps it. `room` of nil means "global" — never evicted. The
 // `animated` flag drives format selection in twab_rewriteEmoteURL —
 // animated emotes need .gif on 7TV (only GIF carries animation in the
 // renderer); static emotes need .webp (some 7TV emotes lack a GIF
@@ -364,7 +374,8 @@ static void twab_registerEmoteLocked(NSString *word, NSString *provider,
                                      NSString *realId, NSString *roomKey,
                                      BOOL animated, CGFloat ratio) {
         NSString *wordKey = twab_wordKey(roomKey, word);
-        if (twab_byWord()[wordKey]) return;
+        NSDictionary *held = twab_byWord()[wordKey];
+        if (held && twab_providerRank(held[@"provider"]) >= twab_providerRank(provider)) return;
         NSString *fakeId = twab_stableFakeIdLocked(provider, realId);
         twab_byWord()[wordKey] = @{@"provider": provider,
                                 @"id": realId,
@@ -907,6 +918,10 @@ void twab_reloadEmotes(void) {
 static NSURL *twab_computeEmoteCDNURL(NSString *provider, NSString *realId, BOOL animated) {
     // WebP throughout: an animated emote's GIF is often 300-600 KB, its WebP
     // a fraction of that. Tweak.x converts animated WebP to GIF on arrival.
+    // 2x is enough for chat (~28 pt): wide stills looked soft because RN had
+    // decoded them at the square slot's size, not because of the file
+    // (see the RCTImageLoader hook in Tweak.x, issue #29; 3x was tried and
+    // didn't help).
     if ([provider isEqualToString:@"7tv"])
         return [NSURL URLWithString:[NSString stringWithFormat:
             @"https://cdn.7tv.app/emote/%@/2x.webp", realId]];
@@ -1066,6 +1081,15 @@ NSURL *twab_realEmoteURL(NSURL *url) {
     if (emotesOn) {
         twab_noteSentChatRequest(request);
         NSURL *real = twab_rewriteEmoteURL(request.URL);
+        NSURL *local = real ? twab_emoteLocalFileURL(real) : nil;
+        if (local) {
+            static _Atomic int localLogs;
+            if (atomic_fetch_add(&localLogs, 1) % 100 == 0)
+                os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] served from disk: %{public}@", real.path);
+            if (![request isKindOfClass:NSMutableURLRequest.class]) request = request.mutableCopy;
+            ((NSMutableURLRequest *)request).URL = local;
+            return %orig(request);
+        }
         if (real) {
             twab_emoteNetStart(real);
             if (![request isKindOfClass:NSMutableURLRequest.class]) request = request.mutableCopy;
@@ -1224,17 +1248,43 @@ static NSString *twab_extractTag(NSString *tagsPart, NSString *key) {
     return [tagsPart substringWithRange:NSMakeRange(start, end - start)];
 }
 
-// Count grapheme clusters over a range. Close enough to Unicode code points
-// for normal chat content (emoji ZWJ sequences differ, but those are rare
-// in chat text and Twitch's parser is grapheme-cluster oriented anyway).
+// Count Unicode code points over a range: Twitch's emote positions (IRC
+// emotes= tag, VOD replay fragment offsets) are in code points. NSString is
+// UTF-16, so a surrogate pair is one position, while ZWJ, skin-tone and
+// variation-selector parts of an emoji each count separately. Counting whole
+// visible characters instead put every emote after a compound emoji (family,
+// flag, ❤️) a few positions early, so the wrong text was replaced
+// (from dragonplus8's fork, 7163da0).
 static NSUInteger twab_charCount(NSString *s, NSRange range) {
-    __block NSUInteger n = 0;
-    [s enumerateSubstringsInRange:range
-                          options:NSStringEnumerationByComposedCharacterSequences
-                       usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) {
-        n++;
-    }];
+    NSUInteger end = NSMaxRange(range);
+    if (end > s.length || end < range.location) return 0;
+    NSUInteger n = 0;
+    for (NSUInteger i = range.location; i < end; i++, n++) {
+        unichar c = [s characterAtIndex:i];
+        if (CFStringIsSurrogateHighCharacter(c) && i + 1 < end &&
+            CFStringIsSurrogateLowCharacter([s characterAtIndex:i + 1])) i++;
+    }
     return n;
+}
+
+// Code-point ranges Twitch already marked as its own emotes in an emotes= tag
+// value ("id:0-4,6-10/id2:12-15"). Words inside them are left to Twitch, as
+// the 7TV extension does (a message's own Twitch emotes outrank every
+// provider). Malformed parts are skipped.
+static NSArray<NSValue *> *twab_nativeEmoteRanges(NSString *value) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *emote in [value componentsSeparatedByString:@"/"]) {
+        NSRange colon = [emote rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        for (NSString *pos in [[emote substringFromIndex:NSMaxRange(colon)] componentsSeparatedByString:@","]) {
+            NSArray *ends = [pos componentsSeparatedByString:@"-"];
+            if (ends.count != 2) continue;
+            NSInteger a = [ends[0] integerValue], b = [ends[1] integerValue];
+            if (a < 0 || b < a) continue;
+            [out addObject:[NSValue valueWithRange:NSMakeRange((NSUInteger)a, (NSUInteger)(b - a + 1))]];
+        }
+    }
+    return out;
 }
 
 // Observe non-PRIVMSG lines (ROOMSTATE etc.) for room-id so we can preload
@@ -1324,10 +1374,13 @@ static NSString *twab_injectIRCEmotes(NSString *line) {
     NSMutableArray<NSString *> *outWords = [NSMutableArray array];
     NSMutableArray<NSArray<NSNumber *> *> *inserts = [NSMutableArray array];  // [origPos, len]
     NSArray<NSString *> *words = [text componentsSeparatedByString:@" "];
+    NSArray<NSValue *> *native = twab_nativeEmoteRanges(twab_extractTag(tagsPart, @"emotes") ?: @"");
     NSUInteger codePos = 0, shift = 0;
     for (NSString *word in words) {
         NSUInteger wordLen = twab_charCount(word, NSMakeRange(0, word.length));
         NSString *fakeId = wordLen ? twab_fakeIdForWord_inRoom(word, roomId) : nil;
+        for (NSValue *r in native)
+            if (fakeId && NSIntersectionRange(r.rangeValue, NSMakeRange(codePos, wordLen)).length) fakeId = nil;
         NSString *outWord = word;
         if (fakeId) {
             CGFloat q = twab_wideRatioForEmoteId(fakeId);
@@ -1449,7 +1502,9 @@ static NSString *twab_moderationNotice(NSString *line) {
 // frame to suppress the notification, or nil to pass the original through.
 static NSString *twab_filterHermesNotification(NSString *frame) {
     if (!frame.length || [frame characterAtIndex:0] != '{') return nil;
-    if (![tweakDefaults boolForKey:TWABKeyHideCommunityHighlights]) return nil;
+    BOOL highlights = [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights];
+    BOOL leaderboard = [tweakDefaults boolForKey:TWABKeyHideLeaderboard];
+    if (!highlights && !leaderboard) return nil;
 
     NSRange notifRange = [frame rangeOfString:@"\"notification\""];
     if (notifRange.location == NSNotFound) return nil;
@@ -1467,6 +1522,33 @@ static NSString *twab_filterHermesNotification(NSString *frame) {
 
     NSString *pubsub = notif[@"pubsub"];
     if (![pubsub isKindOfClass:NSString.class] || !pubsub.length) return nil;
+
+    // Hide Leaderboard: live leaderboard updates (leaderboard-events-v1, e.g.
+    // after a gift batch) refill the strip we emptied, and its hidden contents
+    // leave a blank bar. Payload: {"type":..,"identifier":{"domain":..},"top":..}.
+    if (leaderboard &&
+        [pubsub rangeOfString:@"\"identifier\""].location != NSNotFound &&
+        [pubsub rangeOfString:@"\"domain\""].location != NSNotFound &&
+        [pubsub rangeOfString:@"\"top\""].location != NSNotFound) {
+        static int logs;
+        if (logs++ < 6) os_log(OS_LOG_DEFAULT, "[TWAB-Hide] dropped leaderboard WS update: %{public}@",
+                               [pubsub substringToIndex:MIN(pubsub.length, (NSUInteger)160)]);
+        return @"{\"type\":\"keepalive\"}";
+    }
+    if (!highlights) return nil;
+
+    // Hide Sub Goal: creator-goals-events-v1 (goal_created / _updated /
+    // _achieved / _finished). A gift batch moves the sub goal, the update
+    // brings CreatorGoalBanner back, and removing its views left a blank bar
+    // the banner's size (issue #29).
+    if ([tweakDefaults boolForKey:TWABKeyHideSubGoal]) {
+        for (NSString *t in @[@"\"goal_created\"", @"\"goal_updated\"", @"\"goal_achieved\"", @"\"goal_finished\""]) {
+            if ([pubsub rangeOfString:t].location == NSNotFound) continue;
+            static int logs;
+            if (logs++ < 6) os_log(OS_LOG_DEFAULT, "[TWAB-Hide] dropped goal WS update %{public}@", t);
+            return @"{\"type\":\"keepalive\"}";
+        }
+    }
 
     if ([tweakDefaults boolForKey:TWABKeyHidePredictions] &&
         [pubsub rangeOfString:@"\"outcomes\""].location != NSNotFound &&
