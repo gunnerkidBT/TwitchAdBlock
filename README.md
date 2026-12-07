@@ -21,81 +21,34 @@ on/off switch.
 A modified Twitch iOS app that blocks ads and adds some handy extras.
 
 ### Blocks ads
-- Skips the unskippable pre-roll ads before **live streams** and **recorded
-  videos (VODs)** by routing through an ad-free-country proxy.
-- Clears ad banners and prompts out of the feeds — brand offers, the "buy Bits"
-  prompt, sponsor spots, and the **"Go Ad-Free"** / **"Try Ad-Free"** Turbo
-  buttons (Following tab and your profile).
-- Works out of the box with several built-in servers in different countries:
-  it checks them in the background, spreads streams across the ones that work
-  and switches automatically if one goes down. Pick a country yourself if you
-  like, or add your own proxies.
-- The server list updates by itself, so broken or slow servers can be swapped
-  out without an app update.
-- **Block Tracking** — stops Twitch's usage tracking, crash reports and ad
-  measurement from being sent.
-- Skips the proxy automatically if you already have a subscription or Turbo —
-  you're already ad-free, and it keeps your account details private. You can
-  also pick channels to always skip it for.
+- No pre-roll ads on **live streams** or **VODs** (routed through ad-free-country proxies).
+- No ad banners, Bits prompts, sponsor spots or **"Go Ad-Free"** buttons.
+- Built-in servers that pick themselves and update without an app update. Choose a country or add your own.
+- **Block Tracking** stops Twitch's usage tracking, crash reports and ad measurement.
+- Skips the proxy if you have Turbo or a sub, or on channels you pick.
 
 ### Chat emotes
-- Shows **7TV**, **BetterTTV**, and **FrankerFaceZ** emotes right in chat, both
-  global and per-channel, animated ones included. When several have the same
-  name, chat picks the one the 7TV browser extension would (the channel's own
-  first, then 7TV, FFZ, BTTV), and Twitch's own emotes are never replaced.
-- **Fast:** each channel's emote list is remembered between launches, emotes
-  you've already seen load straight from your phone, and they download in a
-  small format, so they show up almost instantly even in busy chats and don't
-  reload when you switch back to the app.
-- **Wide emotes at full size** — wide emotes keep their shape, show as tall
-  and sharp as normal ones, and the chat line makes room for them so nothing
-  overlaps.
-- **Send them too:** type an emote's name, pick it from Twitch's own emote
-  picker (third-party emotes get their own sections there), or use the **7TV**
-  bar above the keyboard (or press and hold Twitch's emote button) for a
-  searchable list. Your own messages show the emotes right away, and the chat
-  box previews them while you type.
-- They show in **VOD chat replay** too, wide ones included.
-- A **Reload Emotes** button to refresh them if a streamer adds new ones while
-  you're watching.
+- **7TV**, **BetterTTV** and **FrankerFaceZ** emotes, animated, global and per channel.
+- Loads almost instantly, even in busy chats.
+- **Wide emotes** at full size, without overlapping text.
+- **Send them** by name, from Twitch's emote picker, or from the searchable **7TV** bar.
+- Works in **VOD chat replay** too.
+- Tap an emote for its **info card** (name, source, creator).
 
 ### Chat
-- **Emote Size** and **Chat Text Size** — make emotes (Large) and chat
-  messages (Large, Extra Large) bigger without changing the rest of the app.
-- **Keep Deleted Messages** — see messages a moderator removed, with a note
-  saying what happened, worded like Twitch's own.
-- **Auto-Claim Bonus Points** — collects the channel points bonus for you.
+- **Emote Size** and **Chat Text Size**.
+- **Keep Deleted Messages** shows what moderators removed.
+- **Auto-Claim Bonus Points.**
 
 ### Make the app yours
-- **Stream Rewind** — rewind a live stream right in the player: drag the bar,
-  double-tap to skip, and jump back to live, without leaving for the Videos tab.
-  Works on channels that save past broadcasts. An unreleased Twitch feature, so it's
-  experimental and off by default.
-- **Open Twitch links in TwitchMods** — a Safari extension that comes with the
-  app opens twitch.tv links in TwitchMods. Turn it on in Settings → Apps →
-  Safari → Extensions and allow it on twitch.tv (not in the no-plugins IPA).
-- **Default Quality** — streams open in the quality you pick (with a separate
-  one for cellular), dropping to the next one down if a stream doesn't have it.
-- **Past broadcasts (experimental, off by default)** — **Unmute VODs** brings
-  back sound Twitch muted for music while the original audio still exists;
-  **Watch Sub-Only VODs** plays subscriber-only past broadcasts; **Recover
-  VODs** lists and plays a channel's unlisted and deleted broadcasts while
-  they're still on Twitch's servers.
-- **Emote info cards** for 7TV, BTTV and FFZ emotes — tap one to see its name,
-  where it's from and who made it.
-- **Keep Live Feed Playing** — stops the Live feed cutting a stream off and
-  forcing you to tap Watch or Follow.
-- **Pick your launch screen** — open straight to Following, Live, Clips, Browse,
-  and more, instead of Twitch's default.
-- **Declutter** — hide the things you don't use: Stories, "From Channels You
-  Follow", the leaderboard, Subscribe/Bits/Clip/Extensions buttons, the channel
-  bar, the "+" (Create) tab, the shared chat banner, and banners above chat
-  (pinned messages, hype trains, predictions, polls, sub goals, Drops).
-- Clear settings — grouped into pages, with a short description under each
-  option.
-
-### Extras
-- **Back up & restore** all your settings to a file (handy when you reinstall).
+- **Default Quality**, with a separate setting for cellular.
+- **Pick your launch screen** (Following, Live, Clips, Browse and more).
+- **Declutter**: hide Stories, the leaderboard, chat buttons, the channel bar, the Create tab and banners above chat.
+- **Keep Live Feed Playing**: no more "tap Watch or Follow" interruptions.
+- **Open Twitch links in TwitchMods** from Safari (Settings → Apps → Safari → Extensions; not in the no-plugins IPA).
+- **Stream Rewind** *(experimental)*: rewind live streams in the player.
+- **Past broadcasts** *(experimental)*: **Unmute VODs**, **Watch Sub-Only VODs** and **Recover VODs** (unlisted and deleted ones still on Twitch's servers).
+- **Back up & restore** your settings.
 
 For a plain-language list of everything that's changed, see
 [CHANGELOG.md](CHANGELOG.md).
