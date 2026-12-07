@@ -151,11 +151,11 @@ page and jump to **Install**.
 
 **You'll need**
 
-- Windows with WSL (Ubuntu), or any Linux/macOS machine
-- [Theos](https://theos.dev/docs/installation) installed at `~/theos`
+- Linux, macOS, or Windows with WSL (Ubuntu)
+- [Theos](https://theos.dev/docs/installation) (the installer below sets it up at `~/theos`)
+- Python 3
 - A **decrypted** Twitch IPA (the App Store version is encrypted and can't be
   patched)
-- Python 3
 
 **Steps**
 
@@ -165,62 +165,54 @@ page and jump to **Install**.
    bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
    ```
 
-2. Clone and build:
+2. Get the code and build:
 
    ```bash
-   git clone https://github.com/gunnerkidBT/TwitchAdBlock.git
+   git clone --recursive https://github.com/gunnerkidBT/TwitchAdBlock.git
    cd TwitchAdBlock
-   git submodule update --init --recursive
-   export THEOS=~/theos
-   make SIDELOADED=1
+   ./build.sh /path/to/Twitch-decrypted.ipa
    ```
 
-3. Inject the built tweak into your decrypted IPA:
+   That builds the tweak and the Safari extension and patches them into your
+   IPA. The result is `TwitchMods-<version>.ipa` in the repo folder.
 
-   ```bash
-   python3 inject_ipa.py /path/to/Twitch-decrypted.ipa \
-       .theos/obj/debug/TwitchAdBlock.dylib \
-       Twitch-patched.ipa
-   ```
+   Add `--no-plugins` for a build without app extensions. It needs fewer App
+   IDs, which helps on a free Apple ID.
 
-   (This drops the tweak into the app and lets it load plain-HTTP proxy traffic.)
-   Add `--no-plugins` to strip the app extensions (fewer App IDs on a free
-   Apple ID).
-
-**Building the jailbreak debs**
+**Jailbreak packages**
 
 ```bash
-make package FINALPACKAGE=1                               # rootful (iphoneos-arm)
-make clean
-make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless # rootless (iphoneos-arm64)
+./build.sh --debs
 ```
 
-On WSL, build from a copy of the repo inside your Linux home folder: files on
-the Windows drive show up with permissions `dpkg-deb` refuses ("control
-directory has bad permissions 777").
+This puts rootful (`iphoneos-arm`) and rootless (`iphoneos-arm64`) debs in
+`packages/`. On WSL the script builds from a copy in your Linux home folder,
+because `dpkg-deb` rejects files on the Windows drive.
 
 **Publishing a release (maintainer)**
 
 1. Bump `Version:` in `control` and `PACKAGE_VERSION` in the `Makefile`, and
    add a `## vX.Y.Z` section to CHANGELOG.md.
-2. Inject with `--mod-version`, so each mod release gets its own build number.
-   That's how AltStore knows there's an update when only the mod changed. Build
-   the `--no-plugins` IPA and both debs as well:
+2. Build both IPAs and the debs:
 
    ```bash
-   python3 inject_ipa.py Twitch-decrypted.ipa .theos/obj/debug/TwitchAdBlock.dylib \
-       tv.twitch-32.1-TwitchAdBlock-0.1.24.ipa --mod-version 0.1.24
+   ./build.sh Twitch-decrypted.ipa
+   ./build.sh Twitch-decrypted.ipa --no-plugins
+   ./build.sh --debs
    ```
 
-3. Upload the IPAs and debs to a GitHub release tagged like `v32.1-0.1.24`.
+   The IPAs get the mod version as their build number, so AltStore sees an
+   update even when only the mod changed. Rename them to
+   `tv.twitch-<Twitch version>-TwitchAdBlock-<version>[-no-plugins].ipa`.
+3. Upload the IPAs and debs to a GitHub release tagged like `v32.3-0.1.31`.
 4. Add the release to the source and commit `apps.json`:
 
    ```bash
-   python3 make_source.py tv.twitch-32.1-TwitchAdBlock-0.1.24.ipa --tag v32.1-0.1.24
+   python3 make_source.py tv.twitch-32.3-TwitchAdBlock-0.1.31.ipa --tag v32.3-0.1.31 --heading "v0.1.31"
    ```
 
-   The "What's New" text comes from the matching `## v0.1.24` section of
-   CHANGELOG.md. For a Twitch-only rebuild, pass e.g. `--heading "Twitch 32.2"`.
+   The "What's New" text comes from the matching `## v0.1.31` section of
+   CHANGELOG.md. For a Twitch-only rebuild, pass e.g. `--heading "Twitch 32.4"`.
    Every version in `apps.json` needs a unique build number, or AltStore
    rejects the whole source.
 
