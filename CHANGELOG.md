@@ -5,6 +5,48 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.32 — unreleased
+
+**Send Logs button.** Settings → Send Logs collects what TwitchMods logged
+since you opened the app into one file you can attach to a bug report. Proxy
+logins, tokens and chat messages are left out. Needs iOS 15 or later. The file also
+includes your previous session, so it still helps if you closed the app
+after the problem happened, and it still has your lines after a long
+session where iOS no longer gives them back.
+
+**Your own wide emotes keep their size.** A wide 7TV/BTTV/FFZ emote in a
+message you sent could shrink to a square a little while later, while the
+same emote from other people stayed wide, came out narrower than everyone
+else's, or came out far too big after you sent a different wide emote. Emotes
+picked from the suggestions while typing (like ":b" → Binoculars) get their
+own size too. It now matches.
+
+**Emotes in repeated messages.** Some chat apps add a hidden character to a
+message when someone sends it twice in a row, which made the emote show as
+plain text. Those now show as emotes too.
+
+**Long custom timeouts.** For moderators: tapping a name → Timeout → Other
+and entering more than 999 seconds failed with "Unable to timeout user." It
+now works like it does in Mod View.
+
+**Emote Size in VOD chat replay.** Large emotes now apply to chat replay on
+past broadcasts too. The line makes room for them, so nothing overlaps.
+
+**Large emotes make room.** With Emote Size on Large, emotes no longer cover
+the words after them or the message below: the line makes space and the row
+gets taller.
+
+**Updated channel emotes show up.** When a channel replaced a 7TV/BTTV/FFZ
+emote with a new one under the same name (a Christmas version, say), the app
+kept showing the old one. The new one now replaces it.
+
+**Hide Stories stays on.** The stories row could come back after switching
+tabs or accounts. It's now hidden again whenever the feed reappears.
+
+**Sturdier Default Quality.** If a Twitch update changes how the player
+reports its qualities, Default Quality now just stops instead of crashing
+the app.
+
 ## v0.1.31 — December 6, 2026
 
 **Settings in pages.** TwitchMods settings now open on a short list: Ad

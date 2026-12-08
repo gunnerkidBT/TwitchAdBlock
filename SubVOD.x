@@ -185,9 +185,19 @@ static BOOL twab_vodMetadata(NSString *vodId, NSString **cdnBase, NSString **bro
 
     id j = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
     id video = twab_dig(j, @[@"data", @"video"]);
-    if (![video isKindOfClass:NSDictionary.class]) return NO;  // deleted / expired / wrong id
+    if (![video isKindOfClass:NSDictionary.class]) {  // deleted / expired / wrong id
+        id errors = [j isKindOfClass:NSDictionary.class] ? j[@"errors"] : nil;
+        id first = [errors isKindOfClass:NSArray.class] && [errors count] ? errors[0] : nil;
+        id msg = [first isKindOfClass:NSDictionary.class] ? first[@"message"] : nil;
+        os_log(OS_LOG_DEFAULT, "[TWAB-SubVOD] %{public}@ metadata: %{public}@", vodId,
+               !body ? @"no answer in 8 s" : msg ? [NSString stringWithFormat:@"error %@", msg] : @"video is null");
+        return NO;
+    }
     NSString *seek = video[@"seekPreviewsURL"];
-    if (![seek isKindOfClass:NSString.class] || !seek.length) return NO;  // no CDN path (e.g. still processing)
+    if (![seek isKindOfClass:NSString.class] || !seek.length) {  // no CDN path (e.g. still processing)
+        os_log(OS_LOG_DEFAULT, "[TWAB-SubVOD] %{public}@ metadata: no seekPreviewsURL", vodId);
+        return NO;
+    }
 
     NSURL *seekURL = [NSURL URLWithString:seek];
     NSArray<NSString *> *comps = seekURL.pathComponents;  // ["/", <vodSpecialID>, "storyboards", ...]
@@ -217,7 +227,10 @@ static NSString *twab_vodBuildMaster(NSString *vodId, NSString *cdnBase, NSStrin
         NSURL *playlistURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@/%@/%@", cdnBase, q, media]];
         NSInteger st = 0;
         NSData *pl = twab_vodGet(playlistURL, &st);
-        if (!pl) continue;
+        if (!pl) {
+            os_log(OS_LOG_DEFAULT, "[TWAB-SubVOD] %{public}@ %{public}@: %ld", vodId, q, (long)st);
+            continue;
+        }
         @synchronized (twab_vodLock()) { twab_vodPlaylistCache()[playlistURL.absoluteString] = pl; }
         // First quality that resolves (best-first) is the single-rendition
         // fallback the usher wrapper is pointed at.

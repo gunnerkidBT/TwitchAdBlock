@@ -265,7 +265,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case 5:
         case 6:
         case 9: return (NSInteger)[self declutterRowsForSection:section].count;
-        case 7: return 2;  // Tools: export, import
+        case 7: return 3;  // Tools: export, import, send logs
         case 8: return 0;  // version footer only
         default: return 0;
     }
@@ -615,6 +615,11 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                     subtitle:LOC(@"settings.tools.export.desc",
                                                      @"Share your toggles and proxy list as JSON.")
                                       symbol:@"square.and.arrow.up"];
+            if (indexPath.row == 2)
+                return [self iconActionCellWithTitle:LOC(@"settings.tools.logs", @"Send Logs")
+                                            subtitle:LOC(@"settings.tools.logs.desc",
+                                                         @"Share what TwitchMods logged since you opened the app, to attach to a bug report.")
+                                              symbol:@"ladybug"];
             return [self iconActionCellWithTitle:LOC(@"settings.tools.import", @"Import Settings")
                                     subtitle:LOC(@"settings.tools.import.desc",
                                                  @"Select a previously exported JSON file.")
@@ -902,6 +907,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         return;
     }
     if (indexPath.section == 7) {
+        if (indexPath.row == 2) { [self shareLogs:[tableView cellForRowAtIndexPath:shownPath]]; return; }
         if (indexPath.row == 0)
             [self exportSettings:[tableView cellForRowAtIndexPath:shownPath]];
         else
@@ -2097,6 +2103,43 @@ static NSArray<NSString *> *twab_exportKeys(void) {
     av.popoverPresentationController.sourceView = anchor;
     av.popoverPresentationController.sourceRect = anchor.bounds;
     [self presentViewController:av animated:YES completion:nil];
+}
+
+extern NSURL *twab_writeLogReport(NSArray<NSString *> *settingKeys, NSString *screen, NSString **problem);
+extern NSString *twab_screenSummary(void);
+
+- (void)shareLogs:(UITableViewCell *)cell {
+    if (!cell || cell.accessoryView) return;  // already collecting
+    UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [spin startAnimating];
+    cell.accessoryView = spin;
+    NSArray *keys = twab_exportKeys();
+    NSString *screen = twab_screenSummary();
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *problem = nil;
+        NSURL *url = twab_writeLogReport(keys, screen, &problem);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cell.accessoryView = nil;
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!url) {
+                UIAlertController *a = [UIAlertController
+                    alertControllerWithTitle:LOC(@"settings.tools.logs", @"Send Logs")
+                                     message:problem preferredStyle:UIAlertControllerStyleAlert];
+                [a addAction:[UIAlertAction actionWithTitle:LOC(@"settings.ok", @"OK")
+                                                      style:UIAlertActionStyleDefault handler:nil]];
+                [strongSelf presentViewController:a animated:YES completion:nil];
+                return;
+            }
+            UIActivityViewController *av = [[UIActivityViewController alloc]
+                initWithActivityItems:@[ url ] applicationActivities:nil];
+            av.popoverPresentationController.sourceView = cell;
+            av.popoverPresentationController.sourceRect = cell.bounds;
+            [strongSelf presentViewController:av animated:YES completion:nil];
+        });
+    });
 }
 
 - (void)importSettings {

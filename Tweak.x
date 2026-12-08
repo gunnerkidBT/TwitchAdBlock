@@ -312,10 +312,94 @@ void twab_checkPlaylistForAds(NSData *data, NSURLRequest *request) {
     count, host, path);
 }
 
+// Issue #33: viewer card -> Timeout -> Other with more than 999 seconds fails
+// with "Unable to timeout user." (Mod View works). The viewer card sends
+// BanUserFromChatRoom expiresIn as plain seconds ("1000s"), and Twitch's
+// duration parser rejects any number longer than 3 digits (same parser in
+// Twitch's web code: t.length>3 -> null). Mod View and /timeout send the
+// compound form ("16m40s"), so rewrite every expiresIn to that.
+static NSString *twab_formatMagicDuration(NSInteger secs) {
+  NSMutableString *out = [NSMutableString string];
+  NSInteger left = secs;
+  const NSInteger sizes[] = {2592000, 604800, 86400, 3600, 60};
+  NSString *const units[] = {@"mo", @"w", @"d", @"h", @"m"};
+  for (int k = 0; k < 5; k++) {
+    if (left > sizes[k]) {
+      NSInteger n = left / sizes[k];
+      left -= n * sizes[k];
+      [out appendFormat:@"%ld%@", (long)n, units[k]];
+    }
+  }
+  if (left > 0) [out appendFormat:@"%lds", (long)left];
+  return out.length ? out : @"0s";
+}
+
+static NSInteger twab_magicDurationSeconds(NSString *text) {
+  NSString *t = [[text lowercaseString] stringByReplacingOccurrencesOfString:@" " withString:@""];
+  if (!t.length) return -1;
+  static NSRegularExpression *re;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"([0-9]+)(mo|w|d|h|m|s)" options:0 error:nil];
+  });
+  NSCharacterSet *nonDigits = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+  if ([t rangeOfCharacterFromSet:nonDigits].location == NSNotFound) return t.integerValue;
+  NSInteger total = 0;
+  NSUInteger covered = 0;
+  for (NSTextCheckingResult *m in [re matchesInString:t options:0 range:NSMakeRange(0, t.length)]) {
+    if (m.range.location != covered) return -1;
+    covered = NSMaxRange(m.range);
+    NSInteger n = [t substringWithRange:[m rangeAtIndex:1]].integerValue;
+    NSString *u = [t substringWithRange:[m rangeAtIndex:2]];
+    NSInteger mult = [u isEqualToString:@"mo"] ? 2592000 : [u isEqualToString:@"w"] ? 604800
+                   : [u isEqualToString:@"d"] ? 86400 : [u isEqualToString:@"h"] ? 3600
+                   : [u isEqualToString:@"m"] ? 60 : 1;
+    total += n * mult;
+  }
+  return covered == t.length ? total : -1;
+}
+
+NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
+  if (![request.URL.host isEqualToString:@"gql.twitch.tv"] || !request.HTTPBody.length) return request;
+  NSData *needle = [@"BanUserFromChatRoom" dataUsingEncoding:NSUTF8StringEncoding];
+  if ([request.HTTPBody rangeOfData:needle options:0 range:NSMakeRange(0, request.HTTPBody.length)].location == NSNotFound)
+    return request;
+  id body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:NSJSONReadingMutableContainers error:nil];
+  BOOL changed = NO;
+  for (id op in [body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[])) {
+    if (![op isKindOfClass:NSDictionary.class]) continue;
+    id vars = op[@"variables"];
+    id input = [vars isKindOfClass:NSDictionary.class] ? vars[@"input"] : nil;
+    if (![input isKindOfClass:NSMutableDictionary.class]) continue;
+    id exp = input[@"expiresIn"];
+    NSString *raw = [exp isKindOfClass:NSString.class] ? exp
+                  : [exp isKindOfClass:NSNumber.class] ? [exp stringValue] : nil;
+    if (!raw) {
+      os_log(OS_LOG_DEFAULT, "[TWAB-Mod] %{public}@ ban, no expiresIn", op[@"operationName"] ?: @"?");
+      continue;
+    }
+    NSInteger secs = twab_magicDurationSeconds(raw);
+    NSString *fixed = secs > 0 ? twab_formatMagicDuration(secs) : nil;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Mod] %{public}@ expiresIn=%{public}@ -> %{public}@",
+           op[@"operationName"] ?: @"?", raw, fixed ?: @"(left as is)");
+    if (fixed && ![fixed isEqualToString:exp]) {
+      input[@"expiresIn"] = fixed;
+      changed = YES;
+    }
+  }
+  if (!changed) return request;
+  NSData *out = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+  if (!out) return request;
+  NSMutableURLRequest *m = request.mutableCopy;
+  m.HTTPBody = out;
+  return m;
+}
+
 // Server-side video ad blocking
 
 %hook NSURLSession
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+  request = twab_fixTimeoutRequest(request);
   // Targeted diagnostic — only video-path hosts. See the same comment in
   // Emotes.x's __NSURLSessionLocal hook: per-URL logging at Twitch's
   // request rate overflows the log buffers and we lose the lines that
@@ -2154,12 +2238,111 @@ static void twab_widenMarkedAttachments(NSAttributedString *s) {
 }
 
 extern NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str);
+extern NSString *twab_ownDisplayName(void);
 
-// Your own sent message: see twab_sentEmoteSlots in Emotes.x.
+// First pointer-sized word of an ivar (the raw pointer inside a
+// std::shared_ptr / std::weak_ptr), or NULL when there's no such ivar.
+static void *twab_ivarWord(id obj, const char *name) {
+  if (!obj) return NULL;
+  Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+  if (!iv) return NULL;
+  return *(void **)((uint8_t *)(__bridge void *)obj + ivar_getOffset(iv));
+}
+
+// ─── Own-line emotes by event emitter (issue #34) ───
+// Your own line arrives as "<you>: U+FFFC", so a one-emote message can't be
+// told apart from another by its text. But each U+FFFC carries an
+// "EventEmitter" attribute (8 bytes: the emote wrapper's event emitter) and
+// the mounted wrapper view (testID chat-emote-wrapper-<id>) holds the same
+// pointer in _eventEmitter. Wrappers are noted as they appear; a line laid
+// out again later (scrolling, rows reused) finds its exact emotes. Brand-new
+// lines (wrappers not mounted yet) fall back to the typed/sent match.
+extern CGFloat twab_wideRatioForEmoteId(NSString *fakeId);
+static NSMutableDictionary<NSNumber *, NSArray *> *twab_emitterEmotes;  // ptr -> @[weak box, emote id]
+
+@interface TWABWeakBox : NSObject
+@property (nonatomic, weak) id obj;
+@end
+@implementation TWABWeakBox
+@end
+
+static void twab_noteEmoteWrapper(UIView *wrapper, NSString *eid) {
+  void *ptr = twab_ivarWord(wrapper, "_eventEmitter");
+  if (!ptr || !eid.length) return;
+  TWABWeakBox *box = [TWABWeakBox new];
+  box.obj = wrapper;
+  @synchronized (TWABWeakBox.class) {
+    if (!twab_emitterEmotes) twab_emitterEmotes = [NSMutableDictionary dictionary];
+    twab_emitterEmotes[@((uintptr_t)ptr)] = @[box, eid];
+    if (twab_emitterEmotes.count > 600) {
+      // Drop entries whose view is gone or now holds another emitter.
+      for (NSNumber *k in twab_emitterEmotes.allKeys) {
+        UIView *v = [twab_emitterEmotes[k][0] obj];
+        if (!v || (uintptr_t)twab_ivarWord(v, "_eventEmitter") != k.unsignedLongValue)
+          [twab_emitterEmotes removeObjectForKey:k];
+      }
+    }
+  }
+}
+
+// The emote id behind the U+FFFC at `i`, or nil when its wrapper isn't known.
+static NSString *twab_emoteIdForAttachment(NSAttributedString *s, NSUInteger i) {
+  NSData *d = [s attribute:@"EventEmitter" atIndex:i effectiveRange:NULL];
+  if (![d isKindOfClass:NSData.class] || d.length != sizeof(void *)) return nil;
+  void *ptr = NULL;
+  [d getBytes:&ptr length:sizeof(ptr)];
+  if (!ptr) return nil;
+  @synchronized (TWABWeakBox.class) {
+    NSArray *e = twab_emitterEmotes[@((uintptr_t)ptr)];
+    UIView *v = [e[0] obj];
+    // The address can be reused by a later emitter: the view must still hold it.
+    if (!v || twab_ivarWord(v, "_eventEmitter") != ptr) return nil;
+    return e[1];
+  }
+}
+
+// Your own line: the name before ": " is yours.
+static BOOL twab_isOwnChatLine(NSString *str) {
+  NSString *me = twab_ownDisplayName();
+  if (!me.length || [str rangeOfString:@"￼"].location == NSNotFound) return NO;
+  NSMutableString *clean = [str mutableCopy];
+  for (NSString *mark in @[@"⁦", @"⁧", @"⁨", @"⁩", @"‎", @"‏"])
+    [clean replaceOccurrencesOfString:mark withString:@"" options:0 range:NSMakeRange(0, clean.length)];
+  return [clean rangeOfString:[me stringByAppendingString:@": "] options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 static void twab_widenSentAttachments(NSAttributedString *s) {
+  // Exact emotes first; the typed/sent match only fills in the rest.
+  NSMutableIndexSet *exact = [NSMutableIndexSet indexSet];
+  if (twab_isOwnChatLine(s.string)) {
+    NSString *str = s.string;
+    NSRange colon = [str rangeOfString:@": "];
+    for (NSUInteger i = colon.location == NSNotFound ? str.length : colon.location; i < str.length; i++) {
+      if ([str characterAtIndex:i] != 0xFFFC) continue;
+      NSString *eid = twab_emoteIdForAttachment(s, i);
+      if (!eid) continue;
+      NSTextAttachment *att = [s attribute:NSAttachmentAttributeName atIndex:i effectiveRange:NULL];
+      if (![att isKindOfClass:[NSTextAttachment class]]) continue;
+      CGRect b = att.bounds;
+      if (b.size.height <= 0) continue;
+      [exact addIndex:i];
+      CGFloat q = twab_wideRatioForEmoteId(eid);
+      CGFloat w = q > 0 ? round(b.size.height * round(q * 4.0) / 4.0) : b.size.height;
+      if (fabs(b.size.width - w) > 0.5) {
+        static int logs;
+        if (logs < 12) {
+          logs++;
+          os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own emote %{public}@ resized by its own width: %.0f -> %.0f (h %.0f)",
+                 eid, b.size.width, w, b.size.height);
+        }
+        b.size.width = w;
+        att.bounds = b;
+      }
+    }
+  }
   for (NSValue *v in twab_sentEmoteSlots(s.string)) {
     NSRange r = v.rangeValue;
-    if (r.location >= s.length) continue;
+    if (r.location >= s.length || [exact containsIndex:r.location]) continue;
     NSTextAttachment *att = [s attribute:NSAttachmentAttributeName atIndex:r.location effectiveRange:NULL];
     if (![att isKindOfClass:[NSTextAttachment class]]) continue;
     CGRect b = att.bounds;
@@ -2178,11 +2361,15 @@ static BOOL twab_isChatMessageLine(NSString *str) {
   return [str rangeOfString:needle].location != NSNotFound;
 }
 
-// Emote Size grows each chat emote from its left edge (twab_scaleEmoteIfNeeded).
-// Leave that much space after every emote in the message part of the line
-// (kern on its attachment character), so a bigger emote never covers the text
-// after it. Badges sit before the name and are left alone.
-static void twab_roomForScaledEmotes(NSMutableAttributedString *s, CGFloat emoteScale) {
+// Emote Size makes each emote's slot in the message part bigger (width and
+// height), so the text after it moves over and the row gets taller: nothing
+// overlaps. twab_scaleEmoteIfNeeded then fills the slot with the emote.
+// Badges sit before the name and are left alone. The same attachment can come
+// through here more than once; its height marks it as already done (widening
+// only ever changes the width).
+static char twab_grownHeightKey;
+
+static void twab_growEmoteSlots(NSMutableAttributedString *s, CGFloat emoteScale) {
   NSString *str = s.string;
   NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
   NSRange cut = [str rangeOfString:sep];
@@ -2193,9 +2380,14 @@ static void twab_roomForScaledEmotes(NSMutableAttributedString *s, CGFloat emote
              usingBlock:^(NSTextAttachment *att, NSRange range, BOOL *stop) {
     if (![att isKindOfClass:[NSTextAttachment class]]) return;
     CGRect b = att.bounds;
-    // Same size floor twab_scaleEmoteIfNeeded uses (badges and small icons stay put).
+    NSNumber *grown = objc_getAssociatedObject(att, &twab_grownHeightKey);
+    if (grown && fabs(grown.doubleValue - b.size.height) < 0.5) return;
+    // Same size floor as before (badges and small icons stay put).
     if (b.size.width < 20 || b.size.height < 20) return;
-    [s addAttribute:NSKernAttributeName value:@(round((emoteScale - 1.0) * b.size.width)) range:range];
+    CGRect nb = CGRectMake(b.origin.x, round(b.origin.y * emoteScale),
+                           round(b.size.width * emoteScale), round(b.size.height * emoteScale));
+    att.bounds = nb;
+    objc_setAssociatedObject(att, &twab_grownHeightKey, @(nb.size.height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   }];
 }
 
@@ -2212,7 +2404,7 @@ static void twab_roomForScaledEmotes(NSMutableAttributedString *s, CGFloat emote
   if ((!textScaled && !emotesScaled) || result.length == 0 || !twab_isChatMessageLine(result.string)) return result;
 
   NSMutableAttributedString *scaled = [result mutableCopy];
-  if (emotesScaled) twab_roomForScaledEmotes(scaled, emoteScale);
+  if (emotesScaled) twab_growEmoteSlots(scaled, emoteScale);
   if (!textScaled) return scaled;
   [scaled enumerateAttribute:NSFontAttributeName
                      inRange:NSMakeRange(0, scaled.length)
@@ -2704,9 +2896,23 @@ static void twab_layoutWideEmote(UIView *view) {
     objc_setAssociatedObject(view, &twab_wideOrigKey, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   }
   CGPoint oc = [orig[1] CGPointValue];
-  CGFloat w = round(slotW);
+  // Never bigger than the emote's own width: your own line can get a slot
+  // sized for a different emote you sent before (issue #34: Binoculars,
+  // 42x32, drawn twice its size in PauseSNIPER's 2.5-wide slot).
+  CGFloat w = round(MIN(slotW, h * q * 1.05));
+  if (slotW > h * q * 1.1) {
+    static int bigLogs;
+    if (bigLogs < 6) {
+      bigLogs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] wide emote %{public}@ kept to its own width: slot=%.0f h=%.0f ratio=%.2f",
+             twab_chatEmoteId(view), slotW, h, q);
+    }
+  }
   CGRect b = CGRectMake(0, 0, w, w);
-  CGPoint c = CGPointMake(oc.x - h / 2.0 + w / 2.0, oc.y);
+  // Emote Size made the slot taller too: centre on the slot, not on the
+  // emote's original square at its top.
+  CGFloat slotH = view.superview.bounds.size.height;
+  CGPoint c = CGPointMake(oc.x - h / 2.0 + w / 2.0, slotH > h * 1.1 ? slotH / 2.0 : oc.y);
   if (!CGRectEqualToRect(view.bounds, b)) view.bounds = b;
   if (!CGPointEqualToPoint(view.center, c)) view.center = c;
   for (UIView *sub in view.subviews) {
@@ -2729,6 +2935,9 @@ static void twab_layoutWideEmote(UIView *view) {
 }
 
 static void twab_scaleEmoteIfNeeded(UIView *view) {
+  UIView *wrapper = view.superview;
+  if ([wrapper.accessibilityIdentifier hasPrefix:@"chat-emote-wrapper-"])
+    twab_noteEmoteWrapper(wrapper, [wrapper.accessibilityIdentifier substringFromIndex:19]);
   twab_layoutWideEmote(view);
   if (!view.window) return;
   CGFloat totalScale = twab_emoteScale();
@@ -2756,10 +2965,23 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
     }
     return;
   }
-  // Grow from the left edge, not the centre, so a bigger emote doesn't
-  // cover the username in front of it.
-  view.transform = CGAffineTransformMake(totalScale, 0, 0, totalScale,
-                                         (totalScale - 1.0) * sz.width / 2.0, 0);
+  // A wide emote already fills its (grown) slot: twab_layoutWideEmote.
+  if (objc_getAssociatedObject(view, &twab_wideOrigKey)) {
+    view.transform = CGAffineTransformIdentity;
+    return;
+  }
+  // Fill the slot the text layout grew (twab_growEmoteSlots): scale to its
+  // height, centred on it. If the slot hasn't grown (yet), stay normal size
+  // rather than cover the text around it.
+  UIView *slot = view.superview;
+  CGSize ss = slot.bounds.size;
+  if (ss.height < sz.height * 1.1 || ss.height > sz.height * 2) {
+    view.transform = CGAffineTransformIdentity;
+    return;
+  }
+  CGFloat k = ss.height / sz.height;
+  CGPoint c = view.center;
+  view.transform = CGAffineTransformMake(k, 0, 0, k, ss.width / 2.0 - c.x, ss.height / 2.0 - c.y);
   twab_unclipToChatList(view);
 }
 
@@ -2971,7 +3193,7 @@ static CGFloat twab_layerImageShape(CALayer *layer, CGImageRef img, CGRect *unit
 
 // The image itself is on a sublayer (static or animated) of the
 // ImageAttachmentLayer; the attachment layer's frame is the text slot.
-static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h);
+static CGSize twab_slotTextSize(CALayer *slot);
 
 static void twab_replayLayerGotImage(CALayer *imgLayer, id contents) {
   static Class attCls;
@@ -2986,8 +3208,9 @@ static void twab_replayLayerGotImage(CALayer *imgLayer, id contents) {
   CGFloat q = twab_layerImageShape(imgLayer, (__bridge CGImageRef)contents, &unit);
   if (q <= 0) return;
   CGRect sf = slot.frame;
-  if (sf.size.height > 20 && sf.size.width < sf.size.height * 1.15 && twab_slotTextWidth(slot, sf.size.height) > 0)
-    slot.frame = sf;  // runs through the setFrame: hook above, which widens it
+  CGSize text = sf.size.height > 16 ? twab_slotTextSize(slot) : CGSizeZero;
+  if (text.width > sf.size.width + 0.5 || text.height > sf.size.height + 1.5)
+    slot.frame = sf;  // runs through the setFrame: hook below, which resizes it
   if (!CGRectEqualToRect(imgLayer.contentsRect, unit)) {
     // No implicit animation: it would copy Twitch's Swift layer for the
     // presentation tree, which Twitch's layer class traps on.
@@ -3032,37 +3255,54 @@ static CGFloat twab_replayAttachmentRatioAt(NSString *str, NSUInteger idx, BOOL 
   return k < ids.count ? twab_wideRatioForEmoteId(ids[k]) : 0;
 }
 
+// Is the character at idx inside the message part ("name: <here>") of a
+// replay line? RN live chat lines are excluded (they carry U+2069).
+static BOOL twab_replayIdxInMessage(NSString *str, NSUInteger idx) {
+  if (idx >= str.length) return NO;
+  if ([str rangeOfString:@"⁩"].location != NSNotFound) return NO;
+  NSRange colon = [str rangeOfString:@": "];
+  return colon.location != NSNotFound && idx >= NSMaxRange(colon);
+}
+
 %hook NSTextAttachment
 - (CGRect)attachmentBoundsForTextContainer:(NSTextContainer *)tc proposedLineFragment:(CGRect)frag
                              glyphPosition:(CGPoint)pos characterIndex:(NSUInteger)idx {
-  CGRect r = %orig;
-  if (r.size.height <= 0 || fabs(r.size.width - r.size.height) > 1) return r;
   // Decide once per attachment: Twitch measures a line and draws it in
-  // separate passes, and both must agree on every emote's width.
-  static char decidedKey;
-  NSNumber *decided = objc_getAssociatedObject(self, &decidedKey);
-  CGFloat q;
-  if (decided) {
-    q = decided.doubleValue;
-  } else {
-    NSString *str = [tc.layoutManager.textStorage.string copy];
-    BOOL found = NO;
-    q = str.length ? twab_replayAttachmentRatioAt(str, idx, &found) : 0;
-    // Only lock in an answer once the line is recognised (a measuring pass
-    // can see the text without its "name: " prefix).
-    if (found) objc_setAssociatedObject(self, &decidedKey, @(q), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  // separate passes, and both must agree on every emote's size.
+  static char decidedKey, baseKey;
+  NSValue *decided = objc_getAssociatedObject(self, &decidedKey);
+  if (decided) return decided.CGRectValue;
+  // Twitch's own size, from before we changed the attachment's bounds, so a
+  // later pass never scales an already scaled emote again.
+  NSValue *base = objc_getAssociatedObject(self, &baseKey);
+  CGRect r = base ? base.CGRectValue : %orig;
+  if (!base && r.size.height > 0) objc_setAssociatedObject(self, &baseKey, [NSValue valueWithCGRect:r], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (r.size.height <= 0 || fabs(r.size.width - r.size.height) > 1) return r;
+  NSString *str = [tc.layoutManager.textStorage.string copy];
+  if (!str.length) return r;
+  BOOL found = NO;
+  CGFloat q = twab_replayAttachmentRatioAt(str, idx, &found);
+  BOOL inMsg = twab_replayIdxInMessage(str, idx);
+  CGRect out = r;
+  if (q > 0) out.size.width = round(r.size.height * q);
+  // Emote Size: emotes (26 pt; badges are 18) in the message part grow before
+  // the line is measured, so the line itself gets taller and nothing overlaps.
+  CGFloat scale = (inMsg && r.size.height > 20) ? twab_emoteScale() : 1;
+  if (scale > 1.01) {
+    out.size.width = round(out.size.width * scale);
+    out.size.height = round(r.size.height * scale);
+    out.origin.y = round(r.origin.y * scale);
   }
-  if (q > 0) {
-    r.size.width = round(r.size.height * q);
+  // Only lock in an answer once the line is recognised (a measuring pass
+  // can see the text without its "name: " prefix).
+  if (found)
+    objc_setAssociatedObject(self, &decidedKey, [NSValue valueWithCGRect:out], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (!CGRectEqualToRect(out, r)) {
     // Twitch sizes the emote's image layer from the attachment's own bounds.
     NSTextAttachment *me = (NSTextAttachment *)self;
-    CGRect b = me.bounds;
-    if (b.size.height > 0 && fabs(b.size.width - r.size.width) > 0.5) {
-      b.size.width = r.size.width;
-      me.bounds = b;
-    }
+    if (me.bounds.size.height > 0) me.bounds = out;
   }
-  return r;
+  return out;
 }
 %end
 
@@ -3072,13 +3312,13 @@ static id twab_ivarObj(id obj, const char *name) {
   return iv ? object_getIvar(obj, iv) : nil;
 }
 
-// Width the text left for the emote drawn by `slot`: the Nth image layer in
-// a line draws the Nth attachment (whose bounds the hook above widened).
-static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h) {
+// Size the text left for the emote drawn by `slot`: the Nth image layer in
+// a line draws the Nth attachment (whose bounds the hook above set).
+static CGSize twab_slotTextSize(CALayer *slot) {
   static Class attCls;
   if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
   CALayer *msl = slot.superlayer;
-  if (!msl || h <= 0) return 0;
+  if (!msl) return CGSizeZero;
   NSUInteger idx = 0;
   BOOL found = NO;
   for (CALayer *l in msl.sublayers) {
@@ -3086,30 +3326,38 @@ static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h) {
     if (l == slot) { found = YES; break; }
     idx++;
   }
-  if (!found) return 0;
+  if (!found) return CGSizeZero;
   id engine = twab_ivarObj(msl, "$__lazy_storage_$_layoutEngine");
   NSLayoutManager *lm = twab_ivarObj(engine, "layoutManager");
-  if (![lm isKindOfClass:NSLayoutManager.class]) return 0;
+  if (![lm isKindOfClass:NSLayoutManager.class]) return CGSizeZero;
   NSTextStorage *ts = lm.textStorage;
   __block NSUInteger n = 0;
-  __block CGFloat w = 0;
+  __block CGSize size = CGSizeZero;
   [ts enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, ts.length) options:0
               usingBlock:^(NSTextAttachment *att, NSRange r, BOOL *stop) {
     if (![att isKindOfClass:NSTextAttachment.class]) return;
     if (n++ != idx) return;
-    CGRect b = att.bounds;
-    if (fabs(b.size.height - h) < 1.5 && b.size.width > b.size.height * 1.15) w = b.size.width;
+    size = att.bounds.size;
     *stop = YES;
   }];
-  return w;
+  return size;
 }
 
 %hook _TtC6Twitch20ImageAttachmentLayer
 - (void)setFrame:(CGRect)frame {
-  CGFloat w = (frame.size.height > 20 && frame.size.width < frame.size.height * 1.15)
-              ? twab_slotTextWidth((CALayer *)self, frame.size.height) : 0;
-  if (w > 0) {
-    frame.size.width = w;
+  CGFloat h = frame.size.height;
+  CGSize want = h > 16 ? twab_slotTextSize((CALayer *)self) : CGSizeZero;
+  BOOL wider = want.width > frame.size.width + 0.5 && want.width > want.height * 1.15 &&
+               fabs(want.height - h) < 1.5;                       // wide emote, same height
+  BOOL bigger = want.height > h + 1.5 && want.height < h * 2;     // Emote Size grew the slot
+  if (wider || bigger) {
+    static dispatch_once_t once;
+    if (bigger) dispatch_once(&once, ^{
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay emote layer %.0fx%.0f grown to slot %.0fx%.0f",
+             frame.size.width, h, want.width, want.height);
+    });
+    if (bigger) frame.origin.y -= want.height - h;  // keep the bottom on the baseline
+    frame.size = want;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     %orig(frame);
@@ -3124,10 +3372,16 @@ static CGFloat twab_slotTextWidth(CALayer *slot, CGFloat h) {
 - (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
 %end
 %hook _TtC6Twitch28AnimatedImageAttachmentLayer
-- (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
+- (void)setContents:(id)contents {
+  %orig;
+  twab_replayLayerGotImage((CALayer *)self, contents);
+}
 %end
 %hook _TtC6Twitch18AnimatedImageLayer
-- (void)setContents:(id)contents { %orig; twab_replayLayerGotImage((CALayer *)self, contents); }
+- (void)setContents:(id)contents {
+  %orig;
+  twab_replayLayerGotImage((CALayer *)self, contents);
+}
 %end
 
 // ─── twitch.tv links from Safari ─────────────────────────────────────────────
@@ -3366,12 +3620,16 @@ void twab_applySettingsLive(void) {
   });
 }
 
+extern NSString *twab_screenSummary(void);
+
 %hook _TtC6Twitch16TabBarController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     twab_tabBarController = (UITabBarController *)self;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Which screen bug reports come from (folded/unfolded, iPad, rotation).
+        os_log(OS_LOG_DEFAULT, "[TWAB-Screen] at launch: %{public}@", twab_screenSummary());
         UITabBarController *tbc = (UITabBarController *)self;
         NSMutableArray *names = [NSMutableArray array];
         for (UIViewController *vc in tbc.viewControllers) [names addObject:NSStringFromClass(vc.class)];
@@ -3394,6 +3652,14 @@ void twab_applySettingsLive(void) {
 - (void)viewDidLayoutSubviews {
     %orig;
     twab_applyCreateButton((UITabBarController *)self);
+}
+// Window resized: folding/unfolding, iPad multitasking, rotation.
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    %orig;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Screen] window resizing to %.0fx%.0f", size.width, size.height);
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        os_log(OS_LOG_DEFAULT, "[TWAB-Screen] now: %{public}@", twab_screenSummary());
+    }];
 }
 // Declutter: drop the "+" (Create) tab — the view controller whose tab item is
 // Twitch's CreateTabBarItem — whenever Twitch sets the tabs.
@@ -3684,47 +3950,59 @@ static BOOL twab_tryHideStories(UIViewController *vc) {
     return NO;
 }
 
-%hook _TtC6Twitch41DiscoveryFeedShelfContainerViewController
-- (void)viewDidLayoutSubviews {
-    %orig;
-    if (![tweakDefaults boolForKey:TWABKeyHideStories]) return;
-    static BOOL done = NO;
-    if (done) return;
+// Per screen, not app-wide: a static "done" meant a feed rebuilt later (tab
+// switch, account switch, refresh) never got checked again and the stories
+// row came back. Each screen keeps looking until it finds the row, and looks
+// again whenever it reappears.
+static char twab_storiesDoneKey;
 
-    // Each layout pass is an attempt. Cheap — if not found, scan returns
-    // nil; if found, we remove and never run again.
-    if (twab_tryHideStories((UIViewController *)self)) {
-        done = YES;
-        return;
-    }
+static BOOL twab_storiesDone(UIViewController *vc) {
+    return [objc_getAssociatedObject(vc, &twab_storiesDoneKey) boolValue];
+}
 
-    // Plus delayed retries — the SwiftUI host is added lazily a moment
-    // after viewDidLayoutSubviews first fires, so we sweep across the
-    // first few seconds.
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        UIViewController *vc = (UIViewController *)self;
-        __weak UIViewController *weakVC = vc;
-        NSArray<NSNumber *> *delays = @[@500, @1500, @3000, @5000];
-        for (NSNumber *ms in delays) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms.intValue * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{
-                if (done) return;
-                UIViewController *strong = weakVC;
-                if (!strong) return;
-                if (twab_tryHideStories(strong)) done = YES;
-            });
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC),
+static void twab_setStoriesDone(UIViewController *vc, BOOL done) {
+    objc_setAssociatedObject(vc, &twab_storiesDoneKey, done ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void twab_hideStoriesIn(UIViewController *vc) {
+    if (twab_storiesDone(vc)) return;
+    if (twab_tryHideStories(vc)) { twab_setStoriesDone(vc, YES); return; }
+    // The SwiftUI host is added lazily a moment after the first layout, so
+    // sweep across the first few seconds.
+    __weak UIViewController *weakVC = vc;
+    for (NSNumber *ms in @[@500, @1500, @3000, @5000]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms.intValue * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
-            if (!done) {
-                os_log_error(OS_LOG_DEFAULT,
-                    "[TWAB-Stories] gave up after 6s — host never appeared");
-                UIViewController *strong = weakVC;
-                if (strong) twab_dumpVCTree(strong, 0);
+            UIViewController *strong = weakVC;
+            if (!strong || twab_storiesDone(strong)) return;
+            if (twab_tryHideStories(strong)) twab_setStoriesDone(strong, YES);
+        });
+    }
+    static dispatch_once_t once;  // diagnostic only, first screen
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            UIViewController *strong = weakVC;
+            if (strong && !twab_storiesDone(strong)) {
+                os_log_error(OS_LOG_DEFAULT, "[TWAB-Stories] gave up after 6s — host never appeared");
+                twab_dumpVCTree(strong, 0);
             }
         });
     });
+}
+
+%hook _TtC6Twitch41DiscoveryFeedShelfContainerViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (![tweakDefaults boolForKey:TWABKeyHideStories]) return;
+    twab_setStoriesDone((UIViewController *)self, NO);  // may have been rebuilt
+    twab_hideStoriesIn((UIViewController *)self);
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (![tweakDefaults boolForKey:TWABKeyHideStories]) return;
+    UIViewController *vc = (UIViewController *)self;
+    if (twab_storiesDone(vc)) return;
+    if (twab_tryHideStories(vc)) twab_setStoriesDone(vc, YES);
 }
 %end
 

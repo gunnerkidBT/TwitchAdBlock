@@ -81,10 +81,46 @@ NSInteger twab_wantedQuality(void) {
   return [tweakDefaults integerForKey:TWABKeyDefaultQuality];
 }
 
+// IVS getters checked before use: sourceGroup turned from a string into an
+// object in 32.3 and crashed dual-format channels (issue #29). If another one
+// changes type, Default Quality stops (with one log line) instead of crashing.
+static void twab_logWrongType(const char *what, id v) {
+  static NSMutableSet *seen;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
+  NSString *key = @(what);
+  @synchronized (seen) {
+    if ([seen containsObject:key]) return;
+    [seen addObject:key];
+  }
+  os_log(OS_LOG_DEFAULT, "[TWAB-Quality] %{public}s is %{public}@, not a string; skipping",
+         what, NSStringFromClass(object_getClass(v)));
+}
+
+static NSString *twab_qName(IVSQuality *q) {
+  id v = [q respondsToSelector:@selector(name)] ? q.name : nil;
+  if (!v || [v isKindOfClass:NSString.class]) return v;
+  twab_logWrongType("IVSQuality.name", v);
+  return nil;
+}
+
+static NSString *twab_viewStreamUrl(TwitchIVSPlayerView *view) {
+  id v = [view respondsToSelector:@selector(streamUrl)] ? view.streamUrl : nil;
+  if (!v || [v isKindOfClass:NSString.class]) return v;
+  if ([v isKindOfClass:NSURL.class]) return [v absoluteString];
+  twab_logWrongType("TwitchIVSPlayerView.streamUrl", v);
+  return nil;
+}
+
+static NSArray<IVSQuality *> *twab_qualities(IVSPlayer *player) {
+  id v = [player respondsToSelector:@selector(qualities)] ? player.qualities : nil;
+  return [v isKindOfClass:NSArray.class] ? v : nil;
+}
+
 // The number a name starts with ("1080p60" -> 1080). Portrait renditions are
 // named the same way, so this works where the pixel height wouldn't. 0 = audio.
 static NSInteger twab_qualityLines(IVSQuality *q) {
-  return q.name.integerValue;
+  return twab_qName(q).integerValue;
 }
 
 // A source group as a string to compare. Streams with both a landscape and a
@@ -128,7 +164,7 @@ static BOOL twab_qualityInGroup(IVSQuality *q, NSString *group) {
 static IVSQuality *twab_pickQuality(IVSPlayer *player, NSInteger wanted) {
   NSString *group = [player respondsToSelector:@selector(sourceGroup)] ? twab_groupKey(player.sourceGroup) : nil;
   IVSQuality *best = nil, *lowest = nil;
-  for (IVSQuality *q in player.qualities) {
+  for (IVSQuality *q in twab_qualities(player)) {
     NSInteger lines = twab_qualityLines(q);
     if (lines <= 0) continue;
     if (!twab_qualityInGroup(q, group)) continue;
@@ -154,27 +190,34 @@ static NSString *twab_contentKey(NSString *url) {
   return nil;
 }
 
+static NSString *twab_qualityNames(IVSPlayer *player) {
+  NSMutableArray *names = [NSMutableArray array];
+  for (IVSQuality *q in twab_qualities(player)) [names addObject:twab_qName(q) ?: @"?"];
+  return [names componentsJoinedByString:@","];
+}
+
 static void twab_setQuality(TwitchIVSPlayerView *view, IVSPlayer *player, const char *why) {
   TWABQualityState *s = twab_qualityState(player);
   NSInteger target = s.manual ? s.manualLines : twab_wantedQuality();
   IVSQuality *q = target ? twab_pickQuality(player, target) : nil;
-  if (!q) return;
-  if (player.autoQualityMode || ![player.quality.name isEqualToString:q.name]) {
+  NSString *name = twab_qName(q);
+  if (!name.length) return;
+  if (player.autoQualityMode || ![twab_qName(player.quality) isEqualToString:name]) {
     twab_settingQuality = YES;
-    [view setQuality:q.name];
+    [view setQuality:name];
     twab_settingQuality = NO;
   }
-  QLOG("%{public}@: %{public}@ (%{public}s%{public}s, %{public}s), offers %{public}@", s.content, q.name, why,
+  QLOG("%{public}@: %{public}@ (%{public}s%{public}s, %{public}s), offers %{public}@", s.content, name, why,
        s.manual ? ", kept hand pick" : "", atomic_load(&twab_onCellular) ? "cellular" : "wifi",
-       [[player.qualities valueForKey:@"name"] componentsJoinedByString:@","]);
+       twab_qualityNames(player));
 }
 
 // Real streams own the media session; feed previews don't and are capped.
 static void twab_applyDefaultQuality(TwitchIVSPlayerView *view, IVSPlayer *player) {
   if (!twab_wantedQuality() || !view.ownsMediaSession || view.qualityCapEnabled) return;
   TWABQualityState *s = twab_qualityState(player);
-  NSString *url = view.streamUrl, *content = twab_contentKey(url);
-  if (s.loading || !content || !player.qualities.count) return;
+  NSString *url = twab_viewStreamUrl(view), *content = twab_contentKey(url);
+  if (s.loading || !content || !twab_qualities(player).count) return;
   BOOL sameView = s.view == view;
   if (sameView && [s.url isEqualToString:url]) return;
   // A hand pick lasts through reloads and rewinding on the stream it was made
@@ -213,7 +256,7 @@ static void twab_qualityChangedElsewhere(IVSPlayer *player, NSString *name) {
   __weak TwitchIVSPlayerView *weakView = view;
   dispatch_async(dispatch_get_main_queue(), ^{
     TwitchIVSPlayerView *v = weakView;
-    if (v && !s.loading && [s.url isEqualToString:v.streamUrl]) twab_setQuality(v, player, "put back");
+    if (v && !s.loading && [s.url isEqualToString:twab_viewStreamUrl(v)]) twab_setQuality(v, player, "put back");
   });
 }
 
@@ -292,12 +335,12 @@ static void twab_viewChanged(TwitchIVSPlayerView *view) {
 - (void)setQuality:(IVSQuality *)quality {
   %orig;
   if (!NSThread.isMainThread || !twab_settingQuality)
-    twab_qualityChangedElsewhere((IVSPlayer *)self, quality.name ?: @"-");
+    twab_qualityChangedElsewhere((IVSPlayer *)self, twab_qName(quality) ?: @"-");
 }
 - (void)setQuality:(IVSQuality *)quality adaptive:(BOOL)adaptive {
   %orig;
   if (!NSThread.isMainThread || !twab_settingQuality)
-    twab_qualityChangedElsewhere((IVSPlayer *)self, quality.name ?: @"-");
+    twab_qualityChangedElsewhere((IVSPlayer *)self, twab_qName(quality) ?: @"-");
 }
 - (void)setAutoQualityMode:(BOOL)autoMode {
   BOOL was = ((IVSPlayer *)self).autoQualityMode;

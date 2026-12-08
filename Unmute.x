@@ -395,6 +395,8 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
             NSInteger status = http ? http.statusCode : 200;
             BOOL usherReq = [s.request.URL.host isEqualToString:@"usher.ttvnw.net"];
             if (error) {
+                os_log(OS_LOG_DEFAULT, "[TWAB-VOD] %{public}@%{public}@ failed: %{public}@ %ld",
+                       s.request.URL.host, s.request.URL.path, error.domain, (long)error.code);
                 onClient(^{ [s.client URLProtocol:s didFailWithError:error]; });
                 return;
             }
@@ -403,6 +405,9 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
             // Retry until it clears; we only pay this once, since the good copy is
             // cached below and every later request is served from it.
             if (subPlaylist && status != 200 && attempt < 20) {
+                if (attempt == 0 || attempt == 10)
+                    os_log(OS_LOG_DEFAULT, "[TWAB-VOD] %{public}@ refused (%ld), retrying (try %ld of 20)",
+                           s.request.URL.path, (long)status, (long)attempt + 1);
                 usleep(700000);  // ~0.7s between tries, ~14s total
                 if (s.twabStopped) return;
                 [s twab_fetch:req attempt:attempt + 1 onClient:onClient];
@@ -411,6 +416,8 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
             // Still refused: fall back to the copy saved during the rebuild.
             if (subPlaylist && status != 200) {
                 NSData *cached = twab_subVodCachedPlaylist(s.request.URL.absoluteString);
+                os_log(OS_LOG_DEFAULT, "[TWAB-VOD] %{public}@ still refused (%ld) after 20 tries, %{public}s",
+                       s.request.URL.path, (long)status, cached.length ? "using saved copy" : "no saved copy");
                 if (cached.length) { body = cached; status = 200; http = nil; }
             }
             // Keep the good copy so later requests skip the CDN (and its 403s).
@@ -426,8 +433,14 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
                     twab_noteServedMaster(body, s.request.URL);
                 } else {
                     NSData *master = twab_subVodMasterData(s.request);  // blocking, usually cached
+                    os_log(OS_LOG_DEFAULT, "[TWAB-VOD] usher %{public}@ refused (%ld): %{public}s",
+                           s.request.URL.path.lastPathComponent, (long)status,
+                           master.length ? "served the rebuilt playlist" : "rebuild failed, passing the refusal on");
                     if (master.length) { body = master; status = 200; http = nil; }
                 }
+            } else if (status != 200) {
+                os_log(OS_LOG_DEFAULT, "[TWAB-VOD] %{public}@%{public}@ answered %ld",
+                       s.request.URL.host, s.request.URL.path, (long)status);
             } else if (status == 200 && body.length) {
                 // Unmute (restore originals) when it's on — on reconstructed
                 // sub-only/recovered VODs too, now that they're single-rendition

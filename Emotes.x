@@ -364,7 +364,8 @@ static void twab_prefetchThumb(NSString *provider, NSString *realId, BOOL animat
 
 // Register an emote word -> (provider, realId, animated, room). Allocates a
 // synthetic id and updates all indexes atomically. Per room, a name already
-// held by a higher-ranked provider (twab_providerRank) keeps it. `room` of nil means "global" — never evicted. The
+// held by a higher-ranked provider (twab_providerRank) keeps it; the same
+// provider replaces it (newer data). `room` of nil means "global" — never evicted. The
 // `animated` flag drives format selection in twab_rewriteEmoteURL —
 // animated emotes need .gif on 7TV (only GIF carries animation in the
 // renderer); static emotes need .webp (some 7TV emotes lack a GIF
@@ -375,7 +376,10 @@ static void twab_registerEmoteLocked(NSString *word, NSString *provider,
                                      BOOL animated, CGFloat ratio) {
         NSString *wordKey = twab_wordKey(roomKey, word);
         NSDictionary *held = twab_byWord()[wordKey];
-        if (held && twab_providerRank(held[@"provider"]) >= twab_providerRank(provider)) return;
+        // Same provider replaces: the fresh download comes after the disk cache,
+        // and a channel can swap an emote under the same name (a "TIME" turned
+        // into a Christmas version showed the old one until the cache expired).
+        if (held && twab_providerRank(held[@"provider"]) > twab_providerRank(provider)) return;
         NSString *fakeId = twab_stableFakeIdLocked(provider, realId);
         twab_byWord()[wordKey] = @{@"provider": provider,
                                 @"id": realId,
@@ -432,14 +436,35 @@ static void twab_evictOldestRoomsLocked(void) {
     }
 }
 
+// Chatterino, the 7TV extension and others glue an invisible character onto a
+// repeated message so Twitch doesn't drop it as a duplicate ("KEKW" +
+// U+E0000 / U+034F), which made the second "KEKW" in a row stay text
+// (issue #29). Returns the word without them, or nil when there are none.
+static NSString *twab_stripInvisible(NSString *word) {
+    static NSCharacterSet *junk;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *set = [NSMutableCharacterSet characterSetWithCharactersInString:
+            @"\u034F\u180E\u200B\u200C\u200D\u2060\uFEFF"];
+        [set addCharactersInRange:NSMakeRange(0xE0000, 0x80)];  // tag characters
+        junk = set;
+    });
+    NSString *core = [word stringByTrimmingCharactersInSet:junk];
+    return core.length && core.length != word.length ? core : nil;
+}
+
 // The channel's own emote wins over a global one with the same name.
 static NSString *twab_fakeIdForWord_inRoom(NSString *word, NSString *roomId) {
     if (!word.length) return nil;
+    NSString *core = twab_stripInvisible(word);
     __block NSString *result = nil;
     dispatch_sync(twab_emoteQueue(), ^{
-        NSDictionary *e = roomId.length ? twab_byWord()[twab_wordKey(roomId, word)] : nil;
-        if (!e) e = twab_byWord()[twab_wordKey(TWAB_GLOBAL_ROOM, word)];
-        result = e[@"fake"];
+        for (NSString *w in core ? @[word, core] : @[word]) {
+            NSDictionary *e = roomId.length ? twab_byWord()[twab_wordKey(roomId, w)] : nil;
+            if (!e) e = twab_byWord()[twab_wordKey(TWAB_GLOBAL_ROOM, w)];
+            result = e[@"fake"];
+            if (result) break;
+        }
     });
     return result;
 }
@@ -1004,6 +1029,8 @@ NSURL *twab_realEmoteURL(NSURL *url) {
 // The proxy route only rewrites the URL (Luminous-style); the
 // session-switch fallback was removed because it crashes Twitch's video
 // stack when the substituted session is foreign to __NSURLSessionLocal.
+NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request);
+
 %hook __NSURLSessionLocal
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
     // Recursion guard: when the proxy-routing fallback below creates a
@@ -1061,6 +1088,7 @@ NSURL *twab_realEmoteURL(NSURL *url) {
 
     BOOL adBlockOn = [tweakDefaults boolForKey:TWABKeyAdBlockEnabled];
     BOOL emotesOn = [tweakDefaults boolForKey:TWABKeyEmotesEnabled];
+    request = twab_fixTimeoutRequest(request);  // Tweak.x, issue #33
 
     if (adBlockOn && twab_isAdHost(request.URL.host)) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Rewind-Ads] blocked ad host %{public}@", request.URL.host);
@@ -1878,13 +1906,14 @@ static NSDictionary *twab_wideWordsEntry(NSString *text) {
                                   componentsSeparatedByString:@" "];
     NSMutableArray<NSNumber *> *ratios = [NSMutableArray arrayWithCapacity:words.count];
     BOOL any = NO;
+    NSString *room = twab_currentRoom ?: @"";
     for (NSString *w in words) {
-        CGFloat q = w.length ? twab_wideRatioForEmoteId(twab_fakeIdForWord_inRoom(w, twab_currentRoom)) : 0;
-        [ratios addObject:@(q)];
-        if (q > 0) any = YES;
+        NSString *fid = w.length ? twab_fakeIdForWord_inRoom(w, room) : nil;
+        [ratios addObject:@(twab_wideRatioForEmoteId(fid))];
+        if (fid) any = YES;
     }
     if (!any) return nil;
-    return @{@"words": words, @"ratios": ratios, @"t": @(CFAbsoluteTimeGetCurrent())};
+    return @{@"words": words, @"ratios": ratios, @"room": room, @"t": @(CFAbsoluteTimeGetCurrent())};
 }
 
 // What's in the chat box. Your message is shown before it's sent anywhere,
@@ -1902,16 +1931,17 @@ static void twab_noteSentText(NSString *text) {
     NSArray<NSString *> *words = [text componentsSeparatedByString:@" "];
     NSMutableArray<NSNumber *> *ratios = [NSMutableArray arrayWithCapacity:words.count];
     BOOL any = NO;
+    NSString *room = twab_currentRoom ?: @"";
     for (NSString *w in words) {
-        CGFloat q = w.length ? twab_wideRatioForEmoteId(twab_fakeIdForWord_inRoom(w, twab_currentRoom)) : 0;
-        [ratios addObject:@(q)];
-        if (q > 0) any = YES;
+        NSString *fid = w.length ? twab_fakeIdForWord_inRoom(w, room) : nil;
+        [ratios addObject:@(twab_wideRatioForEmoteId(fid))];
+        if (fid) any = YES;
     }
     if (!any) return;
     NSMutableArray *sent = twab_sentMessages();
     @synchronized (sent) {
-        [sent addObject:@{@"words": words, @"ratios": ratios, @"t": @(CFAbsoluteTimeGetCurrent())}];
-        while (sent.count > 5) [sent removeObjectAtIndex:0];
+        [sent addObject:@{@"words": words, @"ratios": ratios, @"room": room, @"t": @(CFAbsoluteTimeGetCurrent())}];
+        while (sent.count > 20) [sent removeObjectAtIndex:0];
     }
 }
 
@@ -1942,19 +1972,24 @@ static void twab_noteSentChatRequest(NSURLRequest *request) {
 
 // Returns (index in s.string, ratio) pairs to widen, as NSValue ranges
 // {location: index, length: quarters}.
+NSString *twab_ownDisplayName(void) { return twab_myDisplayName; }
+
 NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
     NSMutableArray *sent = twab_sentMessages();
     NSArray *snapshot;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // No time limit: React Native lays a message out again whenever its row
+    // is reused or the list shifts, long after it was sent (issue #29: your
+    // own wide emote came back square). Matching needs your own name and the
+    // exact words, so old entries can't widen anyone else's message.
     @synchronized (sent) {
         if (!sent.count && !twab_draftEntry) return nil;
-        [sent filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *m, id b) {
-            return now - [m[@"t"] doubleValue] < 30;
-        }]];
         snapshot = [sent copy];
-        if (twab_draftEntry && now - [twab_draftEntry[@"t"] doubleValue] < 60)
-            snapshot = [snapshot arrayByAddingObject:twab_draftEntry];
+        if (twab_draftEntry) snapshot = [snapshot arrayByAddingObject:twab_draftEntry];
     }
+    // Newest last: a message sent after the draft was noted beats the draft.
+    snapshot = [snapshot sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"t"] compare:b[@"t"]];
+    }];
     if (!snapshot.count || [str rangeOfString:@"\uFFFC"].location == NSNotFound) return nil;
     // Twitch wraps message text in invisible direction marks (U+2068/U+2069,
     // U+200E) and ends lines with a space; match on the text without them,
@@ -1972,6 +2007,14 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
         [origIndex removeLastObject];
     }
     NSArray<NSString *> *rendered = [clean componentsSeparatedByString:@" "];
+    // Issue #34 (own wide emote small the first time): say why a line of yours
+    // with an emote wasn't widened. Few lines, only for your own name.
+    static int ownLogs;
+    if (!twab_myDisplayName.length && ownLogs < 3) {
+        ownLogs++;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own-line check skipped: your display name isn't known yet (no USERSTATE)");
+    }
+    BOOL mineSeen = NO;
     for (NSDictionary *m in snapshot.reverseObjectEnumerator) {
         NSArray<NSString *> *words = m[@"words"];
         NSArray<NSNumber *> *ratios = m[@"ratios"];
@@ -1983,6 +2026,7 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
         if (!me.length || ![who hasSuffix:@":"] ||
             [[who substringToIndex:who.length - 1] rangeOfString:me
                 options:NSCaseInsensitiveSearch | NSBackwardsSearch | NSAnchoredSearch].location == NSNotFound) continue;
+        mineSeen = YES;
         BOOL match = YES;
         for (NSUInteger i = 0; i < words.count && match; i++) {
             NSString *r = rendered[start + i];
@@ -1994,13 +2038,62 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
         NSMutableArray *slots = [NSMutableArray array];
         for (NSUInteger i = 0; i < words.count; i++) {
             NSString *r = rendered[start + i];
+            // The width as it's known now, like other people's messages get:
+            // the value saved while typing can be an earlier, narrower guess
+            // (issue #34: own "o" drawn at about 2/3 of everyone else's).
+            // The saved one is only a fallback.
             CGFloat q = ratios[i].doubleValue;
+            if (r.length == 1 && [r characterAtIndex:0] == 0xFFFC) {
+                CGFloat now = twab_wideRatioForEmoteId(twab_fakeIdForWord_inRoom(words[i], m[@"room"] ?: twab_currentRoom));
+                if (ownLogs < 12 && fabs(now - q) > 0.01) {
+                    ownLogs++;
+                    os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own emote %{public}@: width %.2f now, %.2f when typed",
+                           words[i], now, q);
+                }
+                if (now > 0) q = now;
+            }
             if (q > 0 && [r isEqualToString:@"\uFFFC"] && offset < origIndex.count)
                 [slots addObject:[NSValue valueWithRange:NSMakeRange(origIndex[offset].unsignedIntegerValue,
                                                                      (NSUInteger)lround(q * 4.0))]];
+            else if (q <= 0 && [r isEqualToString:@"\uFFFC"] && ownLogs < 12 &&
+                     !twab_fakeIdForWord_inRoom(words[i], m[@"room"] ?: twab_currentRoom)) {
+                // Square emotes (KEKW) are meant to stay square: only log a
+                // word that isn't a known 3rd-party emote here.
+                ownLogs++;
+                os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own emote %{public}@ left square: not a known 3rd-party emote here", words[i]);
+            }
             offset += r.length + 1;
         }
         return slots.count ? slots : nil;
+    }
+    if (mineSeen && ownLogs < 12) {
+        ownLogs++;
+        // Issue #34: a one-emote line didn't match the one-emote draft. Show
+        // the shown message words and the newest remembered one as code
+        // points, to see what differs (invisible characters, spacing).
+        NSString *(^hex)(NSArray<NSString *> *) = ^NSString *(NSArray<NSString *> *ws) {
+            NSMutableString *o = [NSMutableString string];
+            for (NSString *w in ws) {
+                if (o.length) [o appendString:@" |"];
+                if (o.length > 160) { [o appendString:@" ..."]; break; }
+                // Plain words stay out of the log (people post these publicly).
+                BOOL plain = [w rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithRange:NSMakeRange(0x21, 0x5E)] invertedSet]].location == NSNotFound;
+                if (plain && !twab_fakeIdForWord_inRoom(w, twab_currentRoom ?: @"")) {
+                    [o appendFormat:@"(word, %lu letters)", (unsigned long)w.length];
+                    continue;
+                }
+                for (NSUInteger k = 0; k < w.length && k < 24; k++) {
+                    unichar c = [w characterAtIndex:k];
+                    if (c > 0x20 && c < 0x7F) [o appendFormat:@"%C", c];
+                    else [o appendFormat:@"<%04X>", c];
+                }
+            }
+            return o;
+        };
+        NSDictionary *last = snapshot.lastObject;
+        NSArray *shown = rendered.count > 1 ? [rendered subarrayWithRange:NSMakeRange(1, rendered.count - 1)] : @[];
+        os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own line with an emote matched nothing you typed (%lu words shown, %lu remembered messages): shown %{public}@ / typed %{public}@",
+               (unsigned long)rendered.count, (unsigned long)snapshot.count, hex(shown), hex(last[@"words"] ?: @[]));
     }
     return nil;
 }
@@ -2017,6 +2110,14 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
         block(body);
     };
     %orig(wrapped);
+}
+// Text JavaScript puts in the box (the "value" prop) never comes back through
+// onChangeText. Emote autocomplete does this: typing ":b" and picking
+// Binoculars left the draft at ":b" (or at the emote typed before), so your
+// line got that emote's width (issue #34: too small, or far too big).
+- (void)setValue:(id)value {
+    if ([value isKindOfClass:NSString.class]) twab_noteDraftText(value);
+    %orig;
 }
 %end
 

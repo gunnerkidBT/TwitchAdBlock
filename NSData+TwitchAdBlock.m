@@ -618,6 +618,16 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
         NSMutableDictionary *op = ops[i];
         if ([op isKindOfClass:NSMutableDictionary.class] && twab_isBellOperation(twab_responseOperationName(op, request, i)))
             twab_fixBellState(op[@"data"], 0, &dirty);
+        // Issue #33: what the server says to a timeout/ban.
+        if ([op isKindOfClass:NSDictionary.class] &&
+            [twab_responseOperationName(op, request, i) isEqualToString:@"BanUserFromChatRoom"]) {
+            NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"data": op[@"data"] ?: NSNull.null,
+                                                                  @"errors": op[@"errors"] ?: NSNull.null}
+                                                        options:0 error:nil];
+            NSString *str = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"?";
+            os_log(OS_LOG_DEFAULT, "[TWAB-Mod] BanUserFromChatRoom reply %{public}@",
+                   str.length > 600 ? [str substringToIndex:600] : str);
+        }
     }
     if (!adBlock && !hideStories && !hideAdFree && !hideHighlights) {
         if (!dirty) return self;
