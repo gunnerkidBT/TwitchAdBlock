@@ -5,7 +5,13 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
-## v0.1.32 — unreleased
+## v0.1.32 — December 8, 2026
+
+**Twitch 32.4.** Built for the latest Twitch version.
+
+**Tapping the top of chat works again.** With Hide Channel Bar on, the
+messages that moved up into the bar's old space couldn't be tapped
+(usernames, emotes), most noticeable with several other Declutter options on.
 
 **Send Logs button.** Settings → Send Logs collects what TwitchMods logged
 since you opened the app into one file you can attach to a bug report. Proxy

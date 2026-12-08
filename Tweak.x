@@ -3697,6 +3697,23 @@ extern NSString *twab_screenSummary(void);
 
 // While the launch tab is still being re-checked: a touch on the tab bar, or
 // where one would be, means the user is choosing.
+// Hide Channel Bar touch extension for views that aren't React Native's own
+// classes: chat-message-list sits inside TwitchScrollEndPin (an older-style
+// native view React Native wraps), which said "not inside" above its top
+// edge, so taps in the space chat moved into stopped at
+// chat-message-list-container (confirmed with [TWAB-TopTap]).
+%hook UIView
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+  return %orig || (point.y < 0 && twab_pointInExtendedTop((UIView *)self, point));
+}
+%end
+
+%hook TwitchScrollEndPin
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+  return %orig || twab_pointInExtendedTop((UIView *)self, point);
+}
+%end
+
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
     if (!twab_launchTouched && event.type == UIEventTypeTouches) {
