@@ -5,6 +5,48 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.33 — December 12, 2026
+
+**Sign in with Google and Amazon works.** These used to fail straight away
+in the sideloaded app. The sign-in page now opens inside Twitch instead.
+Sign in with Apple still doesn't work in the sideloaded app.
+
+**Less battery use in busy chats.** Emotes are loaded once and kept ready,
+animated emotes take much less work to play, and on 120 Hz phones they
+redraw at 60. In a busy chat, emotes now cost about the same as having
+them off.
+
+**Faster, more reliable emotes.** The emote picker fills in quickly on
+big channels, reuses emotes you've already seen in chat, and no longer
+leaves blanks. When 7TV is slow, a few stuck images no longer stop the
+rest of chat's emotes from showing.
+
+**Still Emotes in Picker.** New setting under Chat that shows the picker's
+7TV emotes as still pictures. They're up to 50 times smaller, so the picker
+fills in much faster on a slow connection.
+
+**Combined emotes.** 7TV zero-width emotes and BTTV overlays (like
+SantaHat) now sit on top of the emote before them, in live chat and VOD
+replay.
+
+**Animated emotes in VOD chat replay** now move, with the right colours.
+
+**Hide Hype Trains** also hides trains that start while you're watching.
+
+**Ad blocking keeps working when proxy logins change**, without
+restarting the app.
+
+**Past Broadcasts** loads the full list instead of stopping partway.
+
+**Launch page** (like Following) is already showing when the app opens,
+without Live flashing first.
+
+**Saved emote images are capped** (300 MB chat, 200 MB picker). Reload
+Emotes shows the space used and clears it.
+
+**Send Logs** leaves out chat text, names and other personal details, and
+the logs are shorter and more useful.
+
 ## v0.1.32 — December 8, 2026
 
 **Twitch 32.4.** Built for the latest Twitch version.

@@ -122,8 +122,8 @@ void twab_checkProxyStatus(NSString *address, void (^completion)(TWABProxyStatus
         BOOL up = twab_tcpConnectReachable(host, port, 10);
         NSTimeInterval elapsed = -[start timeIntervalSinceNow];
         os_log(OS_LOG_DEFAULT,
-            "[TWAB-Proxy] probe %{public}@:%d reachable=%d in %.2fs",
-            host, port, up, elapsed);
+            "[TWAB-Proxy] probe port %d reachable=%d in %.2fs",
+            port, up, elapsed);
         reply(up ? TWABProxyStatusOnline : TWABProxyStatusOffline);
     });
 }

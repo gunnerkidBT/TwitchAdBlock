@@ -1,3 +1,4 @@
+#import "TWABCompat.h"
 #import <UIKit/UIKit.h>
 #import <os/log.h>
 #import "EmoteCardLabels.h"
@@ -32,11 +33,58 @@ static NSMutableDictionary<NSString *, NSString *> *twab_cardCredits(void) {
     return d;
 }
 
+// Combined emotes: the zero-width emotes drawn on the emote just tapped
+// (Tweak.x notes them as the finger goes down; the tap lands on the base,
+// since a zero-width emote has no room of its own). Used if the card that
+// opens next is for that base.
+static NSDictionary *twab_tapBase;              // entry of the tapped base
+static NSString *twab_tapBaseId;
+static NSArray<NSString *> *twab_tapOverlays;   // their ids
+static CFAbsoluteTime twab_tapTime;
+static NSArray<NSString *> *twab_cardOverlays;  // for the card open now
+
+void twab_emoteCardNoteTap(NSString *baseId, NSArray<NSString *> *overlayIds) {
+    NSDictionary *base = baseId.length ? twab_emoteEntry(baseId) : nil;
+    @synchronized (twab_cardLock()) {
+        twab_tapBase = overlayIds.count ? base : nil;
+        twab_tapBaseId = twab_tapBase ? [baseId copy] : nil;
+        twab_tapOverlays = twab_tapBase ? [overlayIds copy] : nil;
+        twab_tapTime = CFAbsoluteTimeGetCurrent();
+    }
+    // The finger is still down: start the card's images now, so the ones on
+    // top don't arrive after the card opens.
+    if (base) for (NSString *o in overlayIds) {
+        NSDictionary *oe = twab_emoteEntry(o);
+        if (oe) twab_emoteCardPrefetch(o, oe, nil);
+    }
+}
+
+NSArray<NSString *> *twab_emoteCardCurrentOverlays(void) {
+    @synchronized (twab_cardLock()) { return twab_cardOverlays; }
+}
+
+static BOOL twab_sameEmote(NSDictionary *a, NSDictionary *b) {
+    return a && b && [a[@"provider"] isEqual:b[@"provider"]] && [a[@"id"] isEqual:b[@"id"]];
+}
+
+// " · with SteerR" for the card open now.
+static NSString *twab_overlaySuffix(void) {
+    NSArray *ids;
+    @synchronized (twab_cardLock()) { ids = twab_cardOverlays; }
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *i in ids) {
+        NSString *w = twab_emoteEntry(i)[@"word"];
+        if (w.length) [names addObject:w];
+    }
+    return names.count ? [@" · with " stringByAppendingString:[names componentsJoinedByString:@", "]] : @"";
+}
+
 static NSString *twab_labelFor(NSDictionary *entry, NSString *credit) {
     NSString *provider = @{@"7tv": @"7TV", @"bttv": @"BetterTTV", @"ffz": @"FrankerFaceZ"}[entry[@"provider"]] ?: @"Third-party";
     NSString *kind = [entry[@"room"] isEqual:@"__global__"] ? @"global emote" : @"channel emote";
     NSString *label = [NSString stringWithFormat:@"%@ %@", provider, kind];
-    return credit.length ? [label stringByAppendingFormat:@" · %@", credit] : label;
+    if (credit.length) label = [label stringByAppendingFormat:@" · %@", credit];
+    return [label stringByAppendingString:twab_overlaySuffix()];
 }
 
 static NSString *twab_creditKey(NSDictionary *entry) {
@@ -117,6 +165,24 @@ void twab_emoteCardOpening(NSURLRequest *request) {
     if (!eid) return;
     NSDictionary *entry = [tweakDefaults boolForKey:TWABKeyEmotesEnabled] ? twab_emoteEntry(eid) : nil;
     @synchronized (twab_cardLock()) {
+        BOOL recent = entry && CFAbsoluteTimeGetCurrent() - twab_tapTime < 3 && twab_tapBase;
+        BOOL onBase = recent && twab_sameEmote(entry, twab_tapBase);
+        // The tap can land on the zero-width emote drawn on top: show the
+        // card for the emote it's on, with it.
+        BOOL onOverlay = NO;
+        if (recent && !onBase)
+            for (NSString *o in twab_tapOverlays) if (twab_sameEmote(entry, twab_emoteEntry(o))) onOverlay = YES;
+        twab_cardOverlays = (onBase || onOverlay) ? twab_tapOverlays : nil;
+        if (onOverlay) { eid = twab_tapBaseId; entry = twab_tapBase; }
+        twab_tapBase = nil;
+        twab_tapBaseId = nil;
+        twab_tapOverlays = nil;
+    }
+    if (twab_cardOverlays.count) {
+        twab_featureWorked(@"emote-card-combined");
+        os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] %{public}@ opened%{public}@", entry[@"word"], twab_overlaySuffix());
+    }
+    @synchronized (twab_cardLock()) {
         twab_cardLabel = entry ? twab_labelFor(entry, twab_cardCredits()[twab_creditKey(entry)]) : nil;
         twab_cardId = entry ? [eid copy] : nil;
     }
@@ -164,6 +230,14 @@ void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData
     NSString *eid = twab_cardEmoteId(request, &index, &batched);
     NSDictionary *entry = eid ? twab_emoteEntry(eid) : nil;
     if (!entry) { done(data); return; }
+    // Opened on a zero-width emote of a combined one: answer with the emote
+    // it's on (twab_emoteCardOpening switched the card to it).
+    NSString *shownId;
+    NSArray *overlays;
+    @synchronized (twab_cardLock()) { shownId = twab_cardId; overlays = twab_cardOverlays; }
+    NSDictionary *shown = shownId ? twab_emoteEntry(shownId) : nil;
+    NSString *queryId = eid;
+    if (overlays.count && shown && !twab_sameEmote(shown, entry)) { entry = shown; eid = shownId; }
     twab_fetchCredit(entry, ^(NSString *credit) {
       // The card shows a spinner until this answer, so the image goes first and
       // the card opens with it (the wait is capped).
@@ -172,7 +246,7 @@ void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData
         @synchronized (twab_cardLock()) { twab_cardLabel = label; }
         NSNull *none = NSNull.null;
         NSDictionary *op = @{ @"data": @{ @"emote": @{
-            @"__typename": @"Emote", @"id": eid, @"token": entry[@"word"], @"type": @"GLOBALS",
+            @"__typename": @"Emote", @"id": queryId, @"token": entry[@"word"], @"type": @"GLOBALS",
             @"subscriptionTier": none, @"setID": @"0", @"owner": none, @"subscriptionProduct": none,
             @"subscriptionSummaries": none, @"bitsBadgeTierSummary": none } } };
         id json = op;
@@ -182,6 +256,7 @@ void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)(NSData
             json[index] = op;
         }
         NSData *out = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
+        twab_featureWorked(@"emote-card");
         os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] %{public}@: %{public}@", entry[@"word"], label);
         done(out ?: data);
         twab_emoteCardImageRefreshSoon();

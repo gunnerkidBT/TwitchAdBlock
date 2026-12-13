@@ -1,3 +1,4 @@
+#import "TWABCompat.h"
 #import "JSONDig.h"
 #import "NSData+TwitchAdBlock.h"
 #import "SettingsKeys.h"
@@ -60,6 +61,7 @@ static NSSet *twab_fieldAdTypenames(void) {
 static void twab_logStrip(NSString *typename) {
     static int count = 0;
     if (count++ >= 50) return;  // cap so a busy response doesn't flood logs
+    twab_featureWorked(@"ad-strip");
     os_log(OS_LOG_DEFAULT, "[TWAB-Strip] removed typename=%{public}@", typename);
 }
 
@@ -577,6 +579,7 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
             ![status[@"hasActiveTurbo"] isEqual:@YES]) {
             status[@"hasActiveTurbo"] = @YES;
             *dirty = YES;
+            twab_featureWorked(@"hide-ad-free");
             os_log(OS_LOG_DEFAULT, "[TWAB-AdFree] profile: hid Try Ad-Free");
         }
         for (id v in d.allValues) twab_markTurboActive(v, depth + 1, dirty);
@@ -596,6 +599,48 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
                                              options:NSJSONReadingMutableContainers
                                                error:&error];
     if (!json || error) return self;
+
+    // Any request Twitch turns down for its integrity check, by operation
+    // name (only Twitch's own error text is logged). Found so far: Past
+    // Broadcasts "load more" pages; suspected: username change (#35).
+    {
+        id reqJSON = request.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
+        NSArray *reqOps = [reqJSON isKindOfClass:NSArray.class] ? reqJSON : (reqJSON ? @[reqJSON] : @[]);
+        NSArray *respOps = [json isKindOfClass:NSArray.class] ? json : @[json];
+        for (NSUInteger i = 0; i < respOps.count; i++) {
+            NSDictionary *op = [respOps[i] isKindOfClass:NSDictionary.class] ? respOps[i] : nil;
+            for (id e in [op[@"errors"] isKindOfClass:NSArray.class] ? op[@"errors"] : @[]) {
+                NSString *msg = [e isKindOfClass:NSDictionary.class] && [e[@"message"] isKindOfClass:NSString.class] ? e[@"message"] : nil;
+                if (![msg.lowercaseString containsString:@"integrity"]) continue;
+                NSDictionary *rq = i < reqOps.count && [reqOps[i] isKindOfClass:NSDictionary.class] ? reqOps[i] : nil;
+                NSString *name = [rq[@"operationName"] isKindOfClass:NSString.class] ? rq[@"operationName"] : @"?";
+                static int logged;
+                if (logged++ < 40)
+                    os_log(OS_LOG_DEFAULT, "[TWAB-Integrity] %{public}@ failed: %{public}@ (token %{public}s)", name,
+                           msg.length > 120 ? [msg substringToIndex:120] : msg,
+                           [request valueForHTTPHeaderField:@"Client-Integrity"].length ? "sent" : "missing");
+            }
+        }
+    }
+
+    // Issue #35: what Twitch answers a username change. Error codes and
+    // messages only (never the name).
+    NSData *body = request.HTTPBody;
+    if (body.length && [body rangeOfData:[@"ChangeUsername" dataUsingEncoding:NSUTF8StringEncoding]
+                                 options:0 range:NSMakeRange(0, body.length)].location != NSNotFound) {
+        for (id op in [json isKindOfClass:NSArray.class] ? json : @[json]) {
+            if (![op isKindOfClass:NSDictionary.class]) continue;
+            NSMutableArray *errs = [NSMutableArray array];
+            for (id e in [op[@"errors"] isKindOfClass:NSArray.class] ? op[@"errors"] : @[])
+                if ([e isKindOfClass:NSDictionary.class] && [e[@"message"] isKindOfClass:NSString.class]) [errs addObject:e[@"message"]];
+            id payload = [op[@"data"] isKindOfClass:NSDictionary.class] ? op[@"data"][@"changeUsername"] : nil;
+            id code = [payload isKindOfClass:NSDictionary.class] && [payload[@"error"] isKindOfClass:NSDictionary.class]
+                ? payload[@"error"][@"code"] : nil;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Account] username change answer: errors=[%{public}@] code=%{public}@ ok=%d",
+                   [errs componentsJoinedByString:@"; "], code ?: @"none",
+                   errs.count == 0 && !code && [payload isKindOfClass:NSDictionary.class]);
+        }
+    }
 
     // Strip ad nodes. Two strip semantics: arraySet matches array elements
     // (including edge-style {node: {...}}) and is the safe-default; fieldSet
@@ -625,8 +670,14 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
                                                                   @"errors": op[@"errors"] ?: NSNull.null}
                                                         options:0 error:nil];
             NSString *str = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"?";
-            os_log(OS_LOG_DEFAULT, "[TWAB-Mod] BanUserFromChatRoom reply %{public}@",
-                   str.length > 600 ? [str substringToIndex:600] : str);
+            // Error codes only: the reply names the person timed out.
+            NSMutableArray *codes = [NSMutableArray array];
+            NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\"code\":\"([A-Za-z0-9_]+)\""
+                                                                                options:0 error:nil];
+            for (NSTextCheckingResult *m in [re matchesInString:str options:0 range:NSMakeRange(0, str.length)])
+                [codes addObject:[str substringWithRange:[m rangeAtIndex:1]]];
+            os_log(OS_LOG_DEFAULT, "[TWAB-Mod] BanUserFromChatRoom reply: %{public}@",
+                   codes.count ? [codes componentsJoinedByString:@","] : @"no error code");
         }
     }
     if (!adBlock && !hideStories && !hideAdFree && !hideHighlights) {

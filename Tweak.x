@@ -1,9 +1,12 @@
+#import "TWABCompat.h"
 #import <dlfcn.h>
 #import <os/log.h>
 #import <objc/message.h>
 #import <stdatomic.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
+#import "TWABLogTools.h"
+#import "TWABCacheTrim.h"
 #import "Tweak.h"
 #import "SettingsKeys.h"
 #import "ChannelPoints.h"
@@ -273,7 +276,7 @@ static void twab_checkVodPlaylistForAds(NSData *data, NSURLRequest *request) {
     seen[key] = summary;
   }
   NSString *snippet = @"";
-  if (firstHit.location != NSNotFound) {
+  if (NO && firstHit.location != NSNotFound) {  // not logged: playlist lines can carry session data
     NSUInteger start = firstHit.location > 80 ? firstHit.location - 80 : 0;
     NSUInteger len = MIN((NSUInteger)240, data.length - start);
     snippet = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(start, len)]
@@ -297,19 +300,18 @@ void twab_checkPlaylistForAds(NSData *data, NSURLRequest *request) {
   NSString *text = [[NSString alloc] initWithData:[data subdataWithRange:range]
                                          encoding:NSUTF8StringEncoding];
   if (!text) return;
-  BOOL hasAd = [text containsString:@"stitched-ad"] ||
-               [text containsString:@"SCTE35-OUT"] ||
-               [text containsString:@"X-TV-TWITCH-AD"] ||
-               [text containsString:@"CLASS=\"twitch-ad"] ||
-               [text containsString:@"video-weaver"];
-  if (!hasAd) return;
+  NSString *marker = nil;
+  for (NSString *m in @[@"stitched-ad", @"SCTE35-OUT", @"X-TV-TWITCH-AD", @"CLASS=\"twitch-ad", @"video-weaver"])
+    if ([text containsString:m]) { marker = m; break; }
+  if (!marker) return;
+  twab_noteAdPlaylist();
   uint64_t count = atomic_fetch_add(&twab_adDetectCount, 1) + 1;
   double now = CFAbsoluteTimeGetCurrent();
   double last = atomic_exchange(&twab_lastAdLogTime, now);
   if (now - last < 5.0 && count > 1) return;
   os_log(OS_LOG_DEFAULT,
-    "[TWAB-AD-DETECT] ad content in playlist #%llu host=%{public}@ path=%{public}@",
-    count, host, path);
+    "[TWAB-AD-DETECT] ad content in playlist #%llu (%{public}@) host=%{public}@",
+    count, marker, host);
 }
 
 // Issue #33: viewer card -> Timeout -> Other with more than 999 seconds fails
@@ -395,11 +397,89 @@ NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
   return m;
 }
 
+// Past broadcasts list: Twitch fails "load more" pages an integrity check
+// the app doesn't always pass, so the list stops short of the website. Ask
+// for 100 a page (the API's maximum) so one page covers the whole archive.
+// The app's own most recent integrity token (and the device id it was issued
+// for), from its other GQL requests.
+#ifndef TWAB_WIDEN_VIDEO_LIST
+#define TWAB_WIDEN_VIDEO_LIST 1  // the app stops after two pages, so ask for 100 a page
+#endif
+static NSString *twab_appIntegrity, *twab_appIntegrityDevice;
+static NSString *twab_headerNamed(NSDictionary *headers, NSString *name) {
+  for (NSString *k in headers) if ([k caseInsensitiveCompare:name] == NSOrderedSame) return headers[k];
+  return nil;
+}
+
+NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
+  if (![request.URL.host isEqualToString:@"gql.twitch.tv"] || !request.HTTPBody.length) return request;
+  NSDictionary *headers = request.allHTTPHeaderFields;
+  NSString *integrity = twab_headerNamed(headers, @"Client-Integrity");
+  if (integrity.length) {
+    @synchronized (NSURLRequest.class) {
+      twab_appIntegrity = integrity;
+      twab_appIntegrityDevice = twab_headerNamed(headers, @"X-Device-Id");
+    }
+  }
+  NSData *reqBody = request.HTTPBody;
+  NSRange all = NSMakeRange(0, reqBody.length);
+  BOOL isList = [reqBody rangeOfData:[@"VideosListVideos" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:all].location != NSNotFound;
+  // Username change (issue #35): an error in the app, works in the App Store
+  // version; likely the same integrity check. Same fix, untested until a
+  // username can be changed (once per 60 days).
+  BOOL isRename = !isList && [reqBody rangeOfData:[@"ChangeUsername" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:all].location != NSNotFound;
+  if (!isList && !isRename) return request;
+  NSString *what = isRename ? @"username change" : @"list page";
+  if (isRename)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Account] username change sent %{public}s an integrity token",
+           integrity.length ? "with" : "without");
+  // Give the request the app's own token if it went out without one, so it
+  // passes the first time instead of failing and being retried.
+  if (!integrity.length) {
+    NSString *token, *device;
+    @synchronized (NSURLRequest.class) { token = twab_appIntegrity; device = twab_appIntegrityDevice; }
+    NSString *ourDevice = twab_headerNamed(headers, @"X-Device-Id");
+    if (token.length && (!device.length || !ourDevice.length || [device isEqualToString:ourDevice])) {
+      NSMutableURLRequest *m = request.mutableCopy;
+      [m setValue:token forHTTPHeaderField:@"Client-Integrity"];
+      request = m;
+      static int added;
+      if (added++ < 10) os_log(OS_LOG_DEFAULT, "[TWAB-Videos] %{public}@: added the app's integrity token", what);
+    } else {
+      static int missing;
+      if (missing++ < 10) os_log(OS_LOG_DEFAULT, "[TWAB-Videos] %{public}@: no integrity token yet%{public}s",
+                                 what, token.length ? " (device differs)" : "");
+    }
+  }
+  if (isRename) return request;
+  id body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:NSJSONReadingMutableContainers error:nil];
+  BOOL changed = NO;
+  for (id op in [body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[])) {
+    if (![op isKindOfClass:NSDictionary.class] || ![op[@"operationName"] isEqual:@"VideosListVideos"]) continue;
+    id vars = op[@"variables"];
+    if (![vars isKindOfClass:NSMutableDictionary.class]) continue;
+    id limit = vars[@"limit"];
+    if (TWAB_WIDEN_VIDEO_LIST == 0 || ![limit isKindOfClass:NSNumber.class] || [limit integerValue] >= 100) continue;
+    twab_featureWorked(@"past-broadcasts-all");
+    os_log(OS_LOG_DEFAULT, "[TWAB-Videos] list page %{public}s: limit %{public}@ -> 100",
+           vars[@"cursor"] && vars[@"cursor"] != NSNull.null ? "more" : "first", limit);
+    vars[@"limit"] = @100;
+    changed = YES;
+  }
+  if (!changed) return request;
+  NSData *out = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+  if (!out) return request;
+  NSMutableURLRequest *m = request.mutableCopy;
+  m.HTTPBody = out;
+  return m;
+}
+
 // Server-side video ad blocking
 
 %hook NSURLSession
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
   request = twab_fixTimeoutRequest(request);
+  request = twab_widenVideoListRequest(request);
   // Targeted diagnostic — only video-path hosts. See the same comment in
   // Emotes.x's __NSURLSessionLocal hook: per-URL logging at Twitch's
   // request rate overflows the log buffers and we lose the lines that
@@ -407,9 +487,7 @@ NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
   NSString *_host = request.URL.host;
   if (_host && (twab_isPlaylistHost(_host) ||
                 [_host hasSuffix:@"ttvnw.net"])) {
-    os_log(OS_LOG_DEFAULT,
-      "[TWAB-URL] NSURLSession host=%{public}@ path=%{public}@",
-      _host, request.URL.path ?: @"?");
+    twab_logRequest(@"NSURLSession", request.URL);
   }
   NSURLRequest *untracked = twab_trackingBlockedRequest(request);
   if (untracked) return %orig(untracked);
@@ -520,7 +598,7 @@ NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
 %end
 
 // Asset resource loader delegate hook — present in older Twitch versions; silently skipped if missing.
-%hook _TtC6Twitch27AssetResourceLoaderDelegate
+%hook _TtC6Twitch27AssetResourceLoaderDelegate  // twab-compat: optional
 %new
 - (BOOL)handleLoadingRequest:(AVAssetResourceLoadingRequest *)loadingRequest {
   NSURL *URL = loadingRequest.request.URL;
@@ -648,6 +726,7 @@ static NSData *twab_rewriteWatchLimitBytes(NSData *data, NSURLRequest *request, 
       changed = YES;
     }
   }
+  twab_featureWorked(@"watch-limit");
   os_log(OS_LOG_DEFAULT, "[TWAB-Watch] watch limit in %{public}@%{public}@ via %{public}@: %{public}@ -> %{public}@",
          request.URL.host ?: @"?", request.URL.path ?: @"", via,
          [seen componentsJoinedByString:@", "], replacement);
@@ -684,7 +763,13 @@ static NSData *twab_padEmoteToSquare(NSData *data, BOOL pad) {
   NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
   BOOL isWebP = [type isEqualToString:@"org.webmproject.webp"];
   // Within ~10% of square already looks fine stretched.
-  BOOL needPad = pad && w && h && !(w * 10 <= h * 11 && h * 10 <= w * 11);
+  // Animated WebP (React Native's chat path) isn't padded: a padded square
+  // GIF came out 2.75x the size (52 MB vs 20 MB across a day of logs) and
+  // twice the pixels to decode every frame. Its image views are set to
+  // aspect-fit instead (twab_markWideEmoteImage), which draws it the same.
+  // The native path (VOD replay, GIF sources) still pads: replay reads the
+  // real shape from the padding (twab_bandFraction).
+  BOOL needPad = pad && !(animated && isWebP) && w && h && !(w * 10 <= h * 11 && h * 10 <= w * 11);
   BOOL needGif = animated && isWebP;
   if (!w || !h || (!needPad && !needGif)) { CFRelease(src); return nil; }
   size_t cw = needPad ? MAX(w, h) : w, ch = needPad ? MAX(w, h) : h;
@@ -760,12 +845,7 @@ static NSString *twab_fitKey(NSURL *url) {
 static NSString *twab_fitDiskPath(NSURL *url) {
   static NSString *dir;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    dir = [caches stringByAppendingPathComponent:@"TwitchAdBlock/emote_fit"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES
-                                               attributes:nil error:nil];
-  });
+  dispatch_once(&once, ^{ dir = twab_chatEmoteImageDir(); });  // size limit: TWABCacheTrim.m
   uint64_t h = 1469598103934665603ULL;
   for (const char *c = twab_fitKey(url).UTF8String; c && *c; c++) { h ^= (uint8_t)*c; h *= 1099511628211ULL; }
   return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx", h]];
@@ -785,7 +865,7 @@ static NSData *twab_cachedFitEmote(NSURL *url, NSData *data) {
     // the emote can be served from disk next time.
     if (!disk.length && data.length)
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [data writeToFile:path atomically:YES];
+        if ([data writeToFile:path atomically:YES]) twab_emoteImageCacheNoteWrite(NO, data.length);
       });
   }
   return hit == (id)kCFNull ? data : hit;
@@ -798,7 +878,12 @@ NSURL *twab_emoteLocalFileURL(NSURL *url) {
   if (!url) return nil;
   NSString *path = twab_fitDiskPath(url);
   NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-  return [attrs fileSize] > 0 ? [NSURL fileURLWithPath:path] : nil;
+  if ([attrs fileSize] == 0) return nil;
+  // Mark it used (the size limit drops the least recently used first); at
+  // most once a day per file, not on every chat line.
+  if (-[attrs fileModificationDate].timeIntervalSinceNow > 24 * 3600)
+    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:path error:nil];
+  return [NSURL fileURLWithPath:path];
 }
 
 // Original width/height of emote images we've padded, by URL — padding
@@ -837,7 +922,7 @@ static NSData *twab_fitEmoteImage(NSURL *url, NSData *data) {
     NSString *path = twab_fitDiskPath(url);
     NSData *toWrite = padded ?: data;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      [toWrite writeToFile:path atomically:YES];
+      if ([toWrite writeToFile:path atomically:YES]) twab_emoteImageCacheNoteWrite(NO, toWrite.length);
     });
   }
   return padded ?: data;
@@ -861,6 +946,7 @@ extern void twab_emoteCardFill(NSData *data, NSURLRequest *request, void (^done)
 extern NSAttributedString *twab_emoteCardLabelText(NSAttributedString *text);
 // SubVOD.x
 extern NSData *twab_subVodApply(NSData *data, NSURLRequest *request);
+extern void twab_logVideoList(NSData *data, NSURLRequest *request);  // VodRecovery.x
 static char twab_emoteBufferKey, twab_emoteFlushingKey, twab_emoteStartKey, twab_wholeResponseHeldKey;
 
 // Hide Leaderboard: this response can arrive in several chunks, which can't be
@@ -874,6 +960,42 @@ static BOOL twab_requestNamesOperation(NSURLRequest *request, NSString *operatio
 
 // Emote downloads taking over a second are logged with where the time went.
 static NSMutableDictionary<NSString *, NSNumber *> *twab_emoteNetStarts;
+static _Atomic unsigned long twab_emoteNetOK, twab_emoteNetSlow, twab_emoteNetFails;
+static NSOperationQueue *twab_emotePadQueue;
+extern _Atomic unsigned long twab_emoteDiskServes, twab_emoteCacheable, twab_emoteDiskUnique, twab_emoteDiskMaxReads;  // defined by the RCTImageCache hook
+extern _Atomic unsigned long twab_rnCacheAsked, twab_rnCacheHitRN, twab_rnCacheHitOurs;
+static _Atomic unsigned long twab_rescueStarted, twab_rescueFull, twab_rescueSmall, twab_rescueFailed;
+
+// [TWAB-Status] Emote images: downloads done, failed, still waiting (and for
+// how long), and the processing backlog.
+__attribute__((constructor)) static void twab_emoteNetStatusInit(void) {
+  twab_statusRegisterHeaderOnly(@"Emote images", ^NSString *{
+    NSUInteger waiting = 0, stuck = 0;
+    double oldest = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    @synchronized (NSNull.null) {
+      for (NSNumber *t in twab_emoteNetStarts.allValues) {
+        double age = now - t.doubleValue;
+        waiting++;
+        if (age > 30) stuck++;
+        oldest = MAX(oldest, age);
+      }
+    }
+    unsigned long rescued = atomic_load(&twab_rescueStarted);
+    NSString *stalled = rescued
+        ? [NSString stringWithFormat:@"; %lu stalled and fetched separately (%lu full size, %lu smaller, %lu failed)",
+           rescued, atomic_load(&twab_rescueFull), atomic_load(&twab_rescueSmall), atomic_load(&twab_rescueFailed)]
+        : @"";
+    return [NSString stringWithFormat:@"%lu loaded (%lu slow), %lu served from disk (%lu different files, most-read %lu times; %lu handed to RN's cache; RN asked %lu times: %lu from its cache, %lu from ours), %lu failed, %lu loading%@, %lu waiting to be processed%@",
+            atomic_load(&twab_emoteNetOK), atomic_load(&twab_emoteNetSlow), atomic_load(&twab_emoteDiskServes),
+            atomic_load(&twab_emoteDiskUnique), atomic_load(&twab_emoteDiskMaxReads),
+            atomic_load(&twab_emoteCacheable),
+            atomic_load(&twab_rnCacheAsked), atomic_load(&twab_rnCacheHitRN), atomic_load(&twab_rnCacheHitOurs), atomic_load(&twab_emoteNetFails),
+            (unsigned long)waiting,
+            stuck ? [NSString stringWithFormat:@" (%lu for over 30 s, oldest %.0f s)", (unsigned long)stuck, oldest] : @"",
+            (unsigned long)twab_emotePadQueue.operationCount, stalled];
+  });
+}
 
 void twab_emoteNetStart(NSURL *url) {
   NSString *k = url.absoluteString;
@@ -895,6 +1017,8 @@ static void twab_emoteNetEnd(NSURL *url, CFAbsoluteTime firstByte, double padMs,
   }
   if (!st || error) return;
   double total = (CFAbsoluteTimeGetCurrent() - st.doubleValue) * 1000;
+  atomic_fetch_add(&twab_emoteNetOK, 1);
+  if (total > 1000) atomic_fetch_add(&twab_emoteNetSlow, 1);
   if (total > 1000)
     os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] slow: %.0fms total, first byte after %.0fms, processing %.0fms, %lu bytes %{public}@%{public}@",
            total, firstByte ? (firstByte - st.doubleValue) * 1000 : -1, padMs,
@@ -905,14 +1029,13 @@ static void twab_emoteNetEnd(NSURL *url, CFAbsoluteTime firstByte, double padMs,
 // logged in full, then a running count every 25.
 static void twab_emoteNetFailed(NSURL *url, NSInteger status, NSError *error) {
   @synchronized (NSNull.null) { [twab_emoteNetStarts removeObjectForKey:url.absoluteString ?: @""]; }
-  static _Atomic int failures;
-  int n = atomic_fetch_add(&failures, 1) + 1;
+  int n = (int)atomic_fetch_add(&twab_emoteNetFails, 1) + 1;
   if (n <= 10 || n % 25 == 0)
     os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] failed #%d: HTTP %ld %{public}@ %{public}@%{public}@",
            n, (long)status, error.localizedDescription ?: @"", url.host, url.path);
 }
 
-// Padding jobs run on their own queue, a few at a time. Logs when a backlog
+// Padding jobs run on their own queue, three at a time at low priority. Logs when a backlog
 // builds up (a big channel's emotes all arriving at once).
 static void twab_emotePadAsync(dispatch_block_t job) {
   static NSOperationQueue *queue;
@@ -921,8 +1044,12 @@ static void twab_emotePadAsync(dispatch_block_t job) {
   dispatch_once(&once, ^{
     queue = [NSOperationQueue new];
     queue.name = @"twab.emote.pad";
+    // Three at a time (two left new emotes in a busy chat waiting too long),
+    // below video and scrolling: each animated emote is converted once
+    // (then served from disk).
     queue.maxConcurrentOperationCount = 3;
-    queue.qualityOfService = NSQualityOfServiceUserInitiated;
+    queue.qualityOfService = NSQualityOfServiceUtility;
+    twab_emotePadQueue = queue;
   });
   int w = (int)queue.operationCount + 1;
   if (w >= 50 && w >= atomic_load(&peakLogged) + 50) {
@@ -932,6 +1059,129 @@ static void twab_emotePadAsync(dispatch_block_t job) {
     atomic_store(&peakLogged, 0);
   }
   [queue addOperationWithBlock:^{ @autoreleasepool { job(); } }];
+}
+
+// ─── Stalled emote downloads ────────────────────────────────────────────────
+// Twitch's image loader runs only a few downloads at a time. When the 7TV CDN
+// slows to a trickle (seen 2026-12-10: 100-450 KB taking 20-136 s, while the
+// same emote's 1x.webp came in under a second), a handful of stuck downloads
+// hold every slot and no other emote in chat appears. A download still
+// running after 8 s is cancelled to free its slot (that one message shows
+// it blank) and fetched here instead, 2x with 1x as a fallback, then saved
+// processed to disk, so the next time it's in chat it comes from disk.
+static char twab_emoteGaveUpKey;
+
+static NSURLSession *twab_rescueSession(void) {
+  static NSURLSession *session;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.URLCache = nil;
+    cfg.HTTPMaximumConnectionsPerHost = 16;
+    cfg.timeoutIntervalForRequest = 15;
+    cfg.timeoutIntervalForResource = 25;
+    session = [NSURLSession sessionWithConfiguration:cfg];
+  });
+  return session;
+}
+
+// The same emote one size down: 7TV/BTTV 2x.webp -> 1x.webp, FFZ /2 -> /1,
+// Twitch animated/2.webp -> 1.webp.
+static NSURL *twab_smallerEmoteURL(NSURL *url) {
+  NSString *last = url.lastPathComponent, *small = nil;
+  if ([last hasPrefix:@"2x."]) small = [@"1x." stringByAppendingString:[last substringFromIndex:3]];
+  else if ([last isEqualToString:@"2"]) small = @"1";
+  else if ([last isEqualToString:@"2.webp"]) small = @"1.webp";
+  return small ? [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:small] : nil;
+}
+
+static BOOL twab_isImageResponse(NSData *d, NSURLResponse *r, NSError *e) {
+  NSInteger st = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+  return !e && d.length && st >= 200 && st < 300;
+}
+
+static void twab_rescueEmote(NSURL *url) {
+  static NSMutableSet<NSString *> *busy;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ busy = [NSMutableSet set]; });
+  NSString *key = url.absoluteString;
+  if (!key) return;
+  @synchronized (busy) {
+    if ([busy containsObject:key]) return;
+    [busy addObject:key];
+  }
+  unsigned long n = atomic_fetch_add(&twab_rescueStarted, 1) + 1;
+  if (n <= 3)
+    os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] stalled download cancelled after 8 s, fetching it separately: %{public}@%{public}@",
+           url.host, url.path);
+  NSURL *small = twab_smallerEmoteURL(url);
+  // Prefer the full size; use the smaller one only if the full one fails.
+  NSMutableDictionary *st = [NSMutableDictionary dictionary];  // guarded by @synchronized(st)
+  void (^finish)(NSData *, BOOL) = ^(NSData *d, BOOL full) {
+    if (d) {
+      atomic_fetch_add(full ? &twab_rescueFull : &twab_rescueSmall, 1);
+      twab_emotePadAsync(^{ (void)twab_fitEmoteImage(url, d); });  // writes the disk copy
+    } else {
+      atomic_fetch_add(&twab_rescueFailed, 1);
+    }
+    @synchronized (busy) { [busy removeObject:key]; }
+  };
+  NSURLSessionDataTask *smallTask = nil;
+  if (small) {
+    smallTask = [twab_rescueSession() dataTaskWithURL:small completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+      NSData *got = twab_isImageResponse(d, r, e) ? d : nil;
+      BOOL use = NO;
+      @synchronized (st) {
+        if (st[@"done"]) return;
+        if ([st[@"fullFailed"] boolValue]) { st[@"done"] = @YES; use = YES; }
+        else { st[@"small"] = got ?: (id)NSNull.null; }
+      }
+      if (use) finish(got, NO);
+    }];
+  }
+  [[twab_rescueSession() dataTaskWithURL:url completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+    NSData *got = twab_isImageResponse(d, r, e) ? d : nil;
+    id smallResult = nil;
+    @synchronized (st) {
+      if (st[@"done"]) return;
+      if (got || !small) { st[@"done"] = @YES; }
+      else {
+        smallResult = st[@"small"];
+        if (smallResult) st[@"done"] = @YES;
+        else st[@"fullFailed"] = @YES;  // wait for the smaller one
+      }
+    }
+    if (got) { [smallTask cancel]; finish(got, YES); }
+    else if (!small) finish(nil, YES);
+    else if (smallResult) finish(smallResult == NSNull.null ? nil : smallResult, NO);
+  }] resume];
+  [smallTask resume];
+}
+
+// Called by the request hook (Emotes.x) for each emote download handed to
+// Twitch's own session. Checks every 2 s; the 8 s counts from when the task
+// actually runs (the image loader may queue it first).
+static void twab_emoteWatchTick(__weak NSURLSessionDataTask *weakTask, NSURL *real, CFAbsoluteTime runningSince, int ticks) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSURLSessionDataTask *t = weakTask;
+    if (!t || ticks > 150) return;  // finished, or 5 minutes queued
+    NSURLSessionTaskState state = t.state;
+    if (state == NSURLSessionTaskStateCanceling || state == NSURLSessionTaskStateCompleted) return;
+    CFAbsoluteTime since = runningSince;
+    if (state == NSURLSessionTaskStateRunning && !since) since = CFAbsoluteTimeGetCurrent();
+    if (since && CFAbsoluteTimeGetCurrent() - since >= 8) {
+      objc_setAssociatedObject(t, &twab_emoteGaveUpKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      [t cancel];
+      twab_rescueEmote(real);
+      return;
+    }
+    twab_emoteWatchTick(weakTask, real, since, ticks + 1);
+  });
+}
+
+void twab_emoteWatch(NSURLSessionDataTask *task, NSURL *real) {
+  if (!task || !real) return;
+  twab_emoteWatchTick(task, real, 0, 0);
 }
 
 static NSData *twab_bufferEmoteChunk(NSData *data, NSURLSessionDataTask *task) {
@@ -1014,6 +1264,7 @@ static void twab_dvrFetchLiveVod(NSURLRequest *original, NSString *login, void (
       }
     } @catch (__unused id e) {}
     BOOL gqlError = [json isKindOfClass:NSDictionary.class] && json[@"errors"];
+    if (!gqlError) twab_featureWorked(@"stream-rewind");
     os_log(OS_LOG_DEFAULT, "[TWAB-Rewind] %{public}@: %{public}@%{public}@", safe,
            vodID ? [@"VOD " stringByAppendingString:vodID]
                  : [NSString stringWithFormat:@"no live VOD (latest is %@)", status ?: @"none"],
@@ -1162,6 +1413,10 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
     return YES;
   }
   if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
+      (twab_requestNamesOperation(task.originalRequest, @"ChannelProfileVideos") ||
+       twab_requestNamesOperation(task.originalRequest, @"VideosListVideos")))
+    twab_logVideoList(buf, task.originalRequest);
+  if (objc_getAssociatedObject(task, &twab_wholeResponseHeldKey) && !task.error &&
       [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
       (twab_requestNamesOperation(task.originalRequest, @"ChannelProfileVideos") ||
        twab_requestNamesOperation(task.originalRequest, @"ProfileVideos") ||
@@ -1207,7 +1462,14 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
   if (task.error || (status && (status < 200 || status >= 300))) {
     // A failed download isn't an image: pass it on untouched (the slot stays
     // blank, as it would without the mod) and say why.
-    twab_emoteNetFailed(url, status, task.error);
+    // Stopped by us (stalled, fetched separately) or by RN (its row scrolled
+    // away): not a failure.
+    if (objc_getAssociatedObject(task, &twab_emoteGaveUpKey) ||
+        ([task.error.domain isEqualToString:NSURLErrorDomain] && task.error.code == NSURLErrorCancelled)) {
+      @synchronized (NSNull.null) { [twab_emoteNetStarts removeObjectForKey:url.absoluteString ?: @""]; }
+    } else {
+      twab_emoteNetFailed(url, status, task.error);
+    }
     twab_deliverEmote(delegate, session, task, buf);
     complete();
     return YES;
@@ -1302,11 +1564,13 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
     if (!needHold && [tweakDefaults boolForKey:TWABKeyStreamRewind] &&
         twab_requestNamesOperation(dataTask.originalRequest, @"NativeChannelLiveQuery"))
       needHold = YES;  // Stream Rewind: fill in the live VOD
-    if (!needHold && [tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
+    if (!needHold &&
         (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileVideos") ||
          twab_requestNamesOperation(dataTask.originalRequest, @"VideosListVideos")))
-      needHold = YES;  // Recover VODs: add the channel's hidden broadcasts
+      needHold = YES;  // Recover VODs: add the channel's hidden broadcasts (and the list log)
     if (!needHold && twab_isEmoteCardRequest(dataTask.originalRequest)) needHold = YES;
+    // Issue #35: read the username change answer whole for its log line.
+    if (!needHold && twab_requestNamesOperation(dataTask.originalRequest, @"ChangeUsername")) needHold = YES;
     // Bell menu workaround (see twab_isBellOperation): edited whole.
     if (!needHold && (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") ||
                       twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser")))
@@ -1324,7 +1588,8 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
       ![tweakDefaults boolForKey:TWABKeyHideAdFreeButton] &&
       ![tweakDefaults boolForKey:TWABKeyHideCommunityHighlights] &&
       !twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") &&
-      !twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser")) return data;
+      !twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser") &&
+      !twab_requestNamesOperation(dataTask.originalRequest, @"ChangeUsername")) return data;
   return [data twab_responseDataForRequest:dataTask.currentRequest];
 }
 
@@ -1482,7 +1747,11 @@ typedef void (^twab_dataCompletion)(NSData *, NSURLResponse *, NSError *);
 static twab_dataCompletion twab_wrapWatchCompletion(NSURLRequest *request, twab_dataCompletion handler) {
   if (!handler) return handler;
   return ^(NSData *data, NSURLResponse *response, NSError *error) {
-    if (data && [tweakDefaults boolForKey:TWABKeyEmotesEnabled] && twab_isEmoteImageRequest(request) &&
+    // The provider's own GIF (native screens) goes through untouched: that's
+    // what Twitch's native GIF player can play.
+    BOOL providerGif = [request.URL.path hasSuffix:@".gif"] ||
+        ([request.URL.host isEqualToString:@"cdn.betterttv.net"] && !request.URL.pathExtension.length);
+    if (data && !providerGif && [tweakDefaults boolForKey:TWABKeyEmotesEnabled] && twab_isEmoteImageRequest(request) &&
         !twab_isRawEmoteRequest(request)) {
       // Wide 3rd-party emotes. Cached → now; otherwise pad off this queue
       // and call back on it, so padding never stalls other responses.
@@ -1514,6 +1783,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
   NSURLRequest *untracked = twab_trackingBlockedRequest(request);
   if (untracked) return %orig(untracked, completionHandler);
   // Our 3rd-party emote IDs only exist on their real CDNs.
+  twab_compatNoteRequest(request);  // TWABCompat.m
   NSURL *real = request.URL ? twab_realEmoteURL(request.URL) : nil;
   if (real) {
     NSMutableURLRequest *m = request.mutableCopy;
@@ -1556,7 +1826,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 }
 %end
 
-%hook _TtC9TwitchKit18TKURLSessionClient
+%hook _TtC9TwitchKit18TKURLSessionClient  // twab-compat: optional
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
@@ -1571,7 +1841,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 %end
 
 // Apollo.URLSessionClient — used in Twitch 29.x+
-%hook _TtC6Apollo16URLSessionClient
+%hook _TtC6Apollo16URLSessionClient  // twab-compat: optional
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
@@ -1862,7 +2132,12 @@ static void twab_collapseChannelBar(UIView *changed) {
     mask.backgroundColor = UIColor.whiteColor.CGColor;
     region.layer.mask = mask;
     objc_setAssociatedObject(region, &twab_regionMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    os_log(OS_LOG_DEFAULT, "[TWAB-Hide] chat drawing into channel bar space, bar height %.0f", height);
+    // Twitch resets the mask on relayout; say it once per stream screen.
+    static char loggedKey;
+    if (!objc_getAssociatedObject(region, &loggedKey)) {
+      objc_setAssociatedObject(region, &loggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      os_log(OS_LOG_DEFAULT, "[TWAB-Hide] chat drawing into channel bar space, bar height %.0f", height);
+    }
   }
   // The message scroller is unclipped so its rows can draw up into the bar's
   // space, but they must never draw below its bottom edge: that's the chat
@@ -1889,7 +2164,7 @@ static void twab_collapseChannelBar(UIView *changed) {
   CGRect lb = list.bounds;
   static int boxLogs;
   static CGFloat lastListH;
-  if (boxLogs < 20 && fabs(lb.size.height - lastListH) >= 1) {
+  if (boxLogs < 3 && fabs(lb.size.height - lastListH) >= 1) {
     boxLogs++;
     lastListH = lb.size.height;
     CGRect lw = [list convertRect:lb toView:nil], rw = [region convertRect:region.bounds toView:nil];
@@ -2224,6 +2499,18 @@ static void twab_widenMarkedAttachments(NSAttributedString *s) {
   NSUInteger len = str.length;
   for (NSUInteger i = 0; i < len; i++) {
     if ([str characterAtIndex:i] != 0x2063) continue;
+    // U+2063 U+2062: zero-width emote, drawn over the emote before it
+    // (twab_layoutZeroWidthEmote). 1pt so the view still gets laid out.
+    if (i + 2 < len && [str characterAtIndex:i + 1] == 0x2062) {
+      NSTextAttachment *zatt = [s attribute:NSAttachmentAttributeName atIndex:i + 2 effectiveRange:NULL];
+      if ([zatt isKindOfClass:[NSTextAttachment class]] && zatt.bounds.size.height > 0) {
+        CGRect zb = zatt.bounds;
+        zb.size.width = 1;
+        zatt.bounds = zb;
+      }
+      i += 2;
+      continue;
+    }
     NSUInteger j = i + 1, n = 0;
     while (j < len && [str characterAtIndex:j] == 0x2064) { n++; j++; }
     if (j >= len || n < 5) continue;
@@ -2311,9 +2598,12 @@ static BOOL twab_isOwnChatLine(NSString *str) {
   return [clean rangeOfString:[me stringByAppendingString:@": "] options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
-static void twab_widenSentAttachments(NSAttributedString *s) {
+// Returns the U+FFFC indexes the typed/sent match found to be zero-width
+// emotes right after another emote.
+static NSIndexSet *twab_widenSentAttachments(NSAttributedString *s) {
   // Exact emotes first; the typed/sent match only fills in the rest.
   NSMutableIndexSet *exact = [NSMutableIndexSet indexSet];
+  NSMutableIndexSet *zeroWidth = [NSMutableIndexSet indexSet];
   if (twab_isOwnChatLine(s.string)) {
     NSString *str = s.string;
     NSRange colon = [str rangeOfString:@": "];
@@ -2347,9 +2637,12 @@ static void twab_widenSentAttachments(NSAttributedString *s) {
     if (![att isKindOfClass:[NSTextAttachment class]]) continue;
     CGRect b = att.bounds;
     if (b.size.height <= 0) continue;
-    b.size.width = round(b.size.height * (CGFloat)r.length / 4.0);
+    // 0 quarters: a zero-width emote (twab_joinZeroWidthAttachments).
+    b.size.width = r.length ? round(b.size.height * (CGFloat)r.length / 4.0) : 1;
     att.bounds = b;
+    if (!r.length) [zeroWidth addIndex:r.location];
   }
+  return zeroWidth;
 }
 
 // Chat message lines are "<name>: <message>" with the name and the message
@@ -2391,12 +2684,51 @@ static void twab_growEmoteSlots(NSMutableAttributedString *s, CGFloat emoteScale
   }];
 }
 
+extern BOOL twab_isZeroWidthEmoteId(NSString *fakeId);
+
+// Zero-width emotes the chat text doesn't mark: your own lines (Twitch draws
+// them from your typed text) and messages split before the zero-width flag
+// was known. Once the emote views are mounted, each U+FFFC's event emitter
+// names its emote: a zero-width one right after "<emote> " gets a 1pt slot
+// and the space before it is kerned away, so it's laid out like a marked one
+// (twab_layoutZeroWidthEmote puts it over the emote before it).
+static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, NSIndexSet *known) {
+  NSString *str = s.string;
+  if (str.length < 3 || [str rangeOfString:@"￼"].location == NSNotFound || !twab_isChatMessageLine(str))
+    return s;
+  NSMutableAttributedString *out = nil;
+  for (NSUInteger i = 2; i < str.length; i++) {
+    if ([str characterAtIndex:i] != 0xFFFC || [str characterAtIndex:i - 1] != ' ' ||
+        [str characterAtIndex:i - 2] != 0xFFFC) continue;
+    NSString *eid = twab_emoteIdForAttachment(s, i);
+    if (eid ? !twab_isZeroWidthEmoteId(eid) : ![known containsIndex:i]) continue;
+    if (!eid) eid = @"(your message)";
+    NSTextAttachment *att = [s attribute:NSAttachmentAttributeName atIndex:i effectiveRange:NULL];
+    if (![att isKindOfClass:[NSTextAttachment class]] || att.bounds.size.height <= 0) continue;
+    CGRect b = att.bounds;
+    b.size.width = 1;
+    att.bounds = b;
+    UIFont *font = [s attribute:NSFontAttributeName atIndex:i - 1 effectiveRange:NULL];
+    if (![font isKindOfClass:[UIFont class]]) continue;
+    // The chat text scale is applied to this space's font afterwards.
+    CGFloat w = [@" " sizeWithAttributes:@{NSFontAttributeName: font}].width * twab_chatTextScale();
+    if (!out) out = [s mutableCopy];
+    [out addAttribute:NSKernAttributeName value:@(-w) range:NSMakeRange(i - 1, 1)];
+    static int logs;
+    if (logs < 4) {
+      logs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] zero-width %{public}@ joined by its view (space %.1f)", eid, w);
+    }
+  }
+  return out ?: s;
+}
+
 %hook RCTTextLayoutManager
 - (NSAttributedString *)_nsAttributedStringFromAttributedString:(const void *)attributedString {
   NSAttributedString *result = twab_emoteCardLabelText(%orig);
   if (result.length) {
     twab_widenMarkedAttachments(result);
-    twab_widenSentAttachments(result);
+    result = twab_joinZeroWidthAttachments(result, twab_widenSentAttachments(result));
   }
   CGFloat scale = twab_chatTextScale();
   CGFloat emoteScale = twab_emoteScale();
@@ -2456,6 +2788,25 @@ static void twab_unclipToChatList(UIView *view) {
 }
 
 static void twab_scaleEmoteIfNeeded(UIView *view);
+
+// Wide animated emotes aren't padded to square any more (see
+// twab_padEmoteToSquare), so a square slot would squish them. An animated
+// image view showing a wide image is switched to aspect-fit, which draws it
+// letterboxed exactly as the padding did. Twitch's own animated emotes are
+// square, so they're unaffected. (Checked on the image itself: wrapping RN's
+// image-loaded callback to tag our images crashed on device.)
+static void twab_fitTaggedEmoteImage(UIImageView *iv) {
+  static Class animCls;
+  if (!animCls) animCls = objc_getClass("RCTUIImageViewAnimated");
+  if (!animCls || ![iv isKindOfClass:animCls]) return;
+  UIImage *img = [iv respondsToSelector:@selector(animatedImage)]
+      ? ((UIImage *(*)(id, SEL))objc_msgSend)(iv, @selector(animatedImage)) : nil;
+  if (!img) return;  // stills keep their padding; leave them alone
+  CGSize sz = img.size;
+  if (sz.height <= 0 || sz.width <= sz.height * 1.1) return;
+  if (iv.contentMode != UIViewContentModeScaleAspectFit) iv.contentMode = UIViewContentModeScaleAspectFit;
+}
+
 
 // ─── Live declutter ─────────────────────────────────────────────────────────
 // Settings switches for stream-screen buttons apply to what's on screen right
@@ -2535,84 +2886,6 @@ static void twab_rehideTrayButton(UIView *view) {
     os_log(OS_LOG_DEFAULT, "[TWAB-Hide] re-hid %{public}@ (%.0fx%.0f)", testID, view.bounds.size.width, view.bounds.size.height);
 }
 
-// ─── Chat row growth log (diagnostic) ───────────────────────────────────────
-// Issue #29: a new chat message is drawn, then its row grows a frame later
-// and the list nudges. This logs when a row's height changes after it first
-// appeared, and which views (by testID / class) appeared in it meanwhile, so
-// the cause shows up in a device log as [TWAB-RowGrow].
-
-static char twab_rowHeightKey, twab_rowSnapKey;
-
-// Each message is a view with testID "chat-message-row" (confirmed on device:
-// list > content > chat-message-row > gesture detector > chat-message-block).
-static BOOL twab_isChatRow(UIView *v) {
-  return [v.accessibilityIdentifier isEqualToString:@"chat-message-row"];
-}
-
-// testIDs (or class names, for unnamed image/text views) in a row, with counts.
-static NSCountedSet *twab_rowSnapshot(UIView *row) {
-  NSCountedSet *set = [NSCountedSet set];
-  NSMutableArray *stack = [NSMutableArray arrayWithObject:row];
-  static Class imgCls, textCls;
-  if (!imgCls) { imgCls = objc_getClass("RCTImageComponentView"); textCls = objc_getClass("RCTParagraphComponentView"); }
-  int visited = 0;
-  while (stack.count && visited++ < 300) {
-    UIView *v = stack.lastObject;
-    [stack removeLastObject];
-    NSString *aid = v.accessibilityIdentifier;
-    if (aid.length) {
-      // Collapse per-item ids: chat-emote-wrapper-123 -> chat-emote-wrapper-*
-      NSRange r = [aid rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet];
-      [set addObject:r.location != NSNotFound && r.location > 4 ? [[aid substringToIndex:r.location] stringByAppendingString:@"*"] : aid];
-    }
-    if (v != row && ((imgCls && [v isKindOfClass:imgCls]) || (textCls && [v isKindOfClass:textCls])))
-      [set addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f", NSStringFromClass(v.class), v.bounds.size.width, v.bounds.size.height]];
-    [stack addObjectsFromArray:v.subviews];
-  }
-  return set;
-}
-
-static NSString *twab_snapshotDiff(NSCountedSet *before, NSCountedSet *after) {
-  NSMutableArray *parts = [NSMutableArray array];
-  for (NSString *k in after) {
-    NSInteger d = (NSInteger)[after countForObject:k] - (NSInteger)[before countForObject:k];
-    if (d > 0) [parts addObject:[NSString stringWithFormat:@"+%ld %@", (long)d, k]];
-  }
-  for (NSString *k in before) {
-    NSInteger d = (NSInteger)[before countForObject:k] - (NSInteger)[after countForObject:k];
-    if (d > 0) [parts addObject:[NSString stringWithFormat:@"-%ld %@", (long)d, k]];
-  }
-  return parts.count ? [parts componentsJoinedByString:@", "] : @"(no view changes)";
-}
-
-static void twab_watchChatRow(UIView *row) {
-  static int logs;
-  if (logs >= 40 || !twab_isChatRow(row)) return;
-  CGFloat h = row.bounds.size.height;
-  NSArray *prev = objc_getAssociatedObject(row, &twab_rowHeightKey);  // [height, first-seen time]
-  if (!prev) {
-    if (h < 1) return;
-    objc_setAssociatedObject(row, &twab_rowHeightKey, @[@(h), @(CACurrentMediaTime())], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(row, &twab_rowSnapKey, twab_rowSnapshot(row), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    static BOOL announced;
-    if (!announced) { announced = YES; os_log(OS_LOG_DEFAULT, "[TWAB-RowGrow] watching chat rows"); }
-    return;
-  }
-  CGFloat old = [prev[0] doubleValue];
-  if (fabs(h - old) < 1) return;
-  double age = CACurrentMediaTime() - [prev[1] doubleValue];
-  NSCountedSet *now = twab_rowSnapshot(row);
-  // Only growth soon after the row appeared is the nudge; later changes are
-  // recycling or rotation.
-  if (age < 3.0) {
-    logs++;
-    os_log(OS_LOG_DEFAULT, "[TWAB-RowGrow] row %.0f -> %.0f after %.0fms: %{public}@",
-           old, h, age * 1000, twab_snapshotDiff(objc_getAssociatedObject(row, &twab_rowSnapKey), now));
-  }
-  objc_setAssociatedObject(row, &twab_rowHeightKey, @[@(h), prev[1]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  objc_setAssociatedObject(row, &twab_rowSnapKey, now, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
 %hook RCTViewComponentView
 - (void)setAccessibilityIdentifier:(NSString *)identifier {
   %orig;
@@ -2659,7 +2932,6 @@ static void twab_watchChatRow(UIView *row) {
   %orig;
   UIView *view = (UIView *)self;
   twab_undoBarIfNeeded(view);
-  twab_watchChatRow(view);
   // A wide emote's slot can widen after its image was laid out.
   if ([view.accessibilityIdentifier hasPrefix:@"chat-emote-wrapper-"]) {
     static Class imgCls;
@@ -2732,8 +3004,6 @@ static void twab_watchChatRow(UIView *row) {
 }
 - (void)prepareForRecycle {
   twab_restoreDecluttered((UIView *)self);
-  objc_setAssociatedObject(self, &twab_rowHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  objc_setAssociatedObject(self, &twab_rowSnapKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (objc_getAssociatedObject(self, &twab_unclippedKey)) {
     objc_setAssociatedObject(self, &twab_unclippedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((UIView *)self).clipsToBounds = YES;
@@ -2789,7 +3059,7 @@ static NSDictionary *twab_dvrInjectProps(NSDictionary *props, NSString *module, 
   return out;
 }
 
-%hook RCTHost
+%hook RCTHost  // twab-compat: any
 - (id)createSurfaceWithModuleName:(NSString *)moduleName mode:(int)mode initialProperties:(NSDictionary *)properties {
   return %orig(moduleName, mode, twab_dvrInjectProps(properties, moduleName, "host"));
 }
@@ -2798,7 +3068,7 @@ static NSDictionary *twab_dvrInjectProps(NSDictionary *props, NSString *module, 
 }
 %end
 
-%hook RCTFabricSurface
+%hook RCTFabricSurface  // twab-compat: any
 - (id)initWithSurfacePresenter:(id)presenter moduleName:(NSString *)moduleName initialProperties:(NSDictionary *)properties {
   return %orig(presenter, moduleName, twab_dvrInjectProps(properties, moduleName, "surface"));
 }
@@ -2873,7 +3143,119 @@ static void twab_restoreWideEmote(UIView *view) {
     if ([sub isKindOfClass:[UIImageView class]]) sub.frame = view.bounds;
 }
 
+// Size the image views to the emote view's new bounds, and drop/resize the
+// mask that's sized to the original square (it would crop the grown image
+// to its top-left corner).
+static void twab_fitEmoteImageViews(UIView *view, CGRect b) {
+  for (UIView *sub in view.subviews) {
+    if (![sub isKindOfClass:[UIImageView class]]) continue;
+    if (!CGRectEqualToRect(sub.frame, b)) sub.frame = b;
+    sub.contentMode = UIViewContentModeScaleAspectFit;
+    CALayer *mask = sub.layer.mask;
+    if ([mask isKindOfClass:[CAShapeLayer class]]) {
+      sub.layer.mask = nil;
+    } else if (mask && !CGRectEqualToRect(mask.frame, sub.layer.bounds)) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      mask.frame = sub.layer.bounds;
+      [CATransaction commit];
+    }
+  }
+}
+
+extern BOOL twab_isZeroWidthEmoteId(NSString *fakeId);
+
+static BOOL twab_hostsChatEmote(UIView *v, int depth) {
+  if ([v.accessibilityIdentifier hasPrefix:@"chat-emote"]) return YES;
+  if (depth <= 0) return NO;
+  for (UIView *sub in v.subviews)
+    if (twab_hostsChatEmote(sub, depth - 1)) return YES;
+  return NO;
+}
+
+// The emote a zero-width emote goes over: the text layout gave the
+// zero-width one a 1pt slot right after it, so it's the sibling emote slot
+// whose right edge meets ours on the same line. Returns its rect in
+// `view.superview`'s coordinates, or CGRectNull.
+static CGRect twab_zeroWidthBaseRect(UIView *view) {
+  UIView *level = view.superview;
+  for (int k = 0; k < 4 && level.superview; k++, level = level.superview) {
+    CGRect me = level.frame;
+    // Normally the text layout gave us a 1pt slot right after the emote.
+    // Without the marker (the message was split before the zero-width flag
+    // was known) our slot is a full emote with a space before it: take the
+    // emote just left of us, up to about a space's width away.
+    BOOL slot = me.size.width <= 3;
+    BOOL wrapper = [level.accessibilityIdentifier hasPrefix:@"chat-emote-wrapper-"];
+    if (!slot && !wrapper) continue;
+    UIView *best = nil;
+    CGFloat bestGap = slot ? 4 : MAX(4, me.size.height * 0.6);
+    for (UIView *sib in level.superview.subviews) {
+      if (sib == level) continue;
+      CGRect f = sib.frame;
+      if (f.size.width <= 3 || f.size.height <= 0) continue;
+      CGFloat gap = CGRectGetMinX(me) - CGRectGetMaxX(f);
+      if (gap < -2) continue;
+      gap = fabs(gap);
+      CGFloat overlap = MIN(CGRectGetMaxY(f), CGRectGetMaxY(me)) - MAX(CGRectGetMinY(f), CGRectGetMinY(me));
+      if (gap >= bestGap || overlap < MIN(f.size.height, me.size.height) * 0.5) continue;
+      if (!twab_hostsChatEmote(sib, 2)) continue;
+      best = sib;
+      bestGap = gap;
+    }
+    if (best) return [level.superview convertRect:best.frame toView:view.superview];
+    if (wrapper) break;
+  }
+  return CGRectNull;
+}
+
+// Zero-width ("combined") emote: centre it on the emote before it, at that
+// emote's height (a wide overlay keeps its shape: the image is padded to
+// square, so the square grows by its ratio).
+static BOOL twab_layoutZeroWidthEmote(UIView *view, NSString *eid) {
+  CGRect base = twab_zeroWidthBaseRect(view);
+  NSArray *orig = objc_getAssociatedObject(view, &twab_wideOrigKey);
+  if (CGRectIsNull(base) || base.size.height < 10 || base.size.height > 120) {
+    static int missLogs;
+    if (missLogs < 6 && view.window) {
+      missLogs++;
+      NSMutableArray *chain = [NSMutableArray array];
+      for (UIView *v = view.superview; v && chain.count < 5; v = v.superview)
+        [chain addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f n=%lu",
+                          v.accessibilityIdentifier.length ? v.accessibilityIdentifier : NSStringFromClass(v.class),
+                          v.frame.size.width, v.frame.size.height, (unsigned long)v.superview.subviews.count]];
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] zero-width %{public}@ found no emote to go over: %{public}@",
+             eid, [chain componentsJoinedByString:@" < "]);
+    }
+    return NO;
+  }
+  if (!orig) {
+    orig = @[[NSValue valueWithCGRect:view.bounds], [NSValue valueWithCGPoint:view.center]];
+    objc_setAssociatedObject(view, &twab_wideOrigKey, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  CGFloat q = twab_wideRatioForEmoteId(eid);
+  CGFloat side = round(base.size.height * MAX(1.0, q));
+  CGRect b = CGRectMake(0, 0, side, side);
+  CGPoint c = CGPointMake(CGRectGetMidX(base), CGRectGetMidY(base));
+  if (!CGRectEqualToRect(view.bounds, b)) view.bounds = b;
+  if (!CGPointEqualToPoint(view.center, c)) view.center = c;
+  twab_fitEmoteImageViews(view, b);
+  twab_unclipToChatList(view);
+  static int okLogs;
+  if (okLogs < 4) {
+    okLogs++;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Emote] zero-width %{public}@ placed over %.0fx%.0f emote",
+           eid, base.size.width, base.size.height);
+  }
+  return YES;
+}
+
 static void twab_layoutWideEmote(UIView *view) {
+  NSString *zid = twab_chatEmoteId(view);
+  if (twab_isZeroWidthEmoteId(zid)) {
+    if (!twab_layoutZeroWidthEmote(view, zid)) twab_restoreWideEmote(view);
+    return;
+  }
   CGFloat q = twab_wideRatioForEmoteId(twab_chatEmoteId(view));
   NSArray *orig = objc_getAssociatedObject(view, &twab_wideOrigKey);
   CGFloat h = orig ? [orig[0] CGRectValue].size.height : view.bounds.size.height;
@@ -2915,26 +3297,13 @@ static void twab_layoutWideEmote(UIView *view) {
   CGPoint c = CGPointMake(oc.x - h / 2.0 + w / 2.0, slotH > h * 1.1 ? slotH / 2.0 : oc.y);
   if (!CGRectEqualToRect(view.bounds, b)) view.bounds = b;
   if (!CGPointEqualToPoint(view.center, c)) view.center = c;
-  for (UIView *sub in view.subviews) {
-    if (![sub isKindOfClass:[UIImageView class]]) continue;
-    if (!CGRectEqualToRect(sub.frame, b)) sub.frame = b;
-    sub.contentMode = UIViewContentModeScaleAspectFit;
-    // The image view carries a mask sized to the original square, which
-    // would crop the grown image to its top-left corner.
-    CALayer *mask = sub.layer.mask;
-    if ([mask isKindOfClass:[CAShapeLayer class]]) {
-      sub.layer.mask = nil;
-    } else if (mask && !CGRectEqualToRect(mask.frame, sub.layer.bounds)) {
-      [CATransaction begin];
-      [CATransaction setDisableActions:YES];
-      mask.frame = sub.layer.bounds;
-      [CATransaction commit];
-    }
-  }
+  twab_fitEmoteImageViews(view, b);
   twab_unclipToChatList(view);
 }
 
 static void twab_scaleEmoteIfNeeded(UIView *view) {
+  for (UIView *sub in view.subviews)
+    if ([sub isKindOfClass:[UIImageView class]]) twab_fitTaggedEmoteImage((UIImageView *)sub);
   UIView *wrapper = view.superview;
   if ([wrapper.accessibilityIdentifier hasPrefix:@"chat-emote-wrapper-"])
     twab_noteEmoteWrapper(wrapper, [wrapper.accessibilityIdentifier substringFromIndex:19]);
@@ -3038,54 +3407,97 @@ static void twab_scaleEmoteIfNeeded(UIView *view) {
 
 static char twab_animEndsKey;
 
-// Cumulative end time of each frame (last = loop length), kept on the image.
-static NSArray<NSNumber *> *twab_animFrameEnds(UIImage *img, NSUInteger n) {
-  NSArray *ends = objc_getAssociatedObject(img, &twab_animEndsKey);
-  if (ends.count == n) return ends;
+// Cumulative end time of each frame (last = loop length), kept on the image
+// as a plain double array (this runs every screen refresh for every animated
+// emote on screen, so no boxed numbers or linear scans).
+static NSData *twab_animFrameEnds(UIImage *img, NSUInteger n) {
+  NSData *ends = objc_getAssociatedObject(img, &twab_animEndsKey);
+  if (ends.length == n * sizeof(double)) return ends;
   SEL durSel = sel_registerName("animatedImageDurationAtIndex:");
   if (![img respondsToSelector:durSel]) return nil;
-  NSMutableArray *m = [NSMutableArray arrayWithCapacity:n];
-  double total = 0;
+  NSMutableData *m = [NSMutableData dataWithLength:n * sizeof(double)];
+  double *e = m.mutableBytes, total = 0;
   for (NSUInteger i = 0; i < n; i++) {
     double d = ((NSTimeInterval (*)(id, SEL, NSUInteger))objc_msgSend)(img, durSel, i);
     total += d > 0 ? d : 0.1;
-    [m addObject:@(total)];
+    e[i] = total;
   }
   objc_setAssociatedObject(img, &twab_animEndsKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   return m;
 }
 
+// The Emotes setting, re-read at most once a second instead of on every
+// refresh of every animated view.
+static BOOL twab_emotesOnCached(void) {
+  static BOOL on;
+  static CFTimeInterval checked;
+  CFTimeInterval now = CACurrentMediaTime();
+  if (now - checked > 1.0) {
+    checked = now;
+    on = [tweakDefaults boolForKey:TWABKeyEmotesEnabled];
+  }
+  return on;
+}
+
 static void twab_syncAnimatedFrame(RCTUIImageViewAnimated *v, CADisplayLink *link) {
-  if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return;
+  if (!twab_emotesOnCached()) return;
   // A frame not decoded yet: RN waits for it; resync once it's there.
   if (v.bufferMiss) return;
   NSUInteger n = v.totalFrameCount;
   UIImage *img = v.animatedImage;
   if (n < 2 || !img) return;
-  NSArray<NSNumber *> *ends = twab_animFrameEnds(img, n);
-  double total = ends.lastObject.doubleValue;
-  if (ends.count != n || total <= 0) return;
-  double now = CACurrentMediaTime();
-  double toNext = link.targetTimestamp - now;  // what RN adds this tick
+  NSData *endsData = twab_animFrameEnds(img, n);
+  if (!endsData) return;
+  const double *ends = endsData.bytes;
+  double total = ends[n - 1];
+  if (total <= 0) return;
+  double toNext = link.targetTimestamp - CACurrentMediaTime();  // what RN adds this tick
   double t = fmod(link.targetTimestamp, total);
-  NSUInteger i = 0;
-  while (i < n - 1 && ends[i].doubleValue <= t) i++;
-  double offset = t - (i ? ends[i - 1].doubleValue : 0);
+  // First frame whose end is past t.
+  NSUInteger lo = 0, hi = n - 1;
+  while (lo < hi) {
+    NSUInteger mid = (lo + hi) / 2;
+    if (ends[mid] <= t) lo = mid + 1; else hi = mid;
+  }
+  NSUInteger i = lo;
+  double offset = t - (i ? ends[i - 1] : 0);
   if (v.currentFrameIndex == i) {
     v.currentTime = offset - toNext;  // RN adds toNext, stays on frame i
   } else {
     // Put it on the frame before, due now: RN steps onto frame i at offset.
     NSUInteger prev = (i + n - 1) % n;
-    double prevDur = ends[prev].doubleValue - (prev ? ends[prev - 1].doubleValue : 0);
+    double prevDur = ends[prev] - (prev ? ends[prev - 1] : 0);
     v.currentFrameIndex = prev;
     v.currentTime = prevDur + offset - toNext;
   }
 }
 
 %hook RCTUIImageViewAnimated
+- (void)setImage:(UIImage *)image {
+  %orig;
+  twab_fitTaggedEmoteImage((UIImageView *)self);
+}
 - (void)displayDidRefresh:(CADisplayLink *)link {
   twab_syncAnimatedFrame((RCTUIImageViewAnimated *)self, link);
   %orig;
+}
+// RN never sets a frame rate, and Twitch opts into 120 Hz, so every animated
+// image on screen woke 120 times a second. Animated emotes change frame at
+// most 50 times a second (20 ms delays), so 60 shows them the same at half
+// the wake-ups. Video and scrolling keep their own rate.
+- (CADisplayLink *)displayLink {
+  CADisplayLink *link = %orig;
+  if (@available(iOS 15.0, *)) {
+    if (link && link.preferredFrameRateRange.maximum != 60) {
+      static dispatch_once_t once;
+      dispatch_once(&once, ^{
+        os_log(OS_LOG_DEFAULT, "[TWAB-Emote] animated images refresh at up to 60/s (screen max %ld/s)",
+               (long)UIScreen.mainScreen.maximumFramesPerSecond);
+      });
+      link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+    }
+  }
+  return link;
 }
 %end
 
@@ -3095,6 +3507,69 @@ static void twab_syncAnimatedFrame(RCTUIImageViewAnimated *v, CADisplayLink *lin
 // blurry wide stills, while animated ones (never downscaled) stayed sharp
 // (issue #29). Our emotes are requested with no target size, so RN decodes
 // them at the file's full size (64 px tall at 2x; tiny in memory).
+// React Native keeps decoded images in RCTImageCache only for HTTP responses
+// whose headers allow it (Cache-Control / Expires / Last-Modified). Emotes
+// served from our disk copy come back as plain file responses, so they were
+// never cached: every time an emote appeared in chat it was read from disk and
+// decoded again (about 8,000 times an hour in one busy chat). Give those a
+// cacheable HTTP response so RN keeps the decoded image like a CDN one.
+_Atomic unsigned long twab_emoteDiskServes, twab_emoteCacheable, twab_emoteDiskUnique, twab_emoteDiskMaxReads;
+_Atomic unsigned long twab_rnCacheAsked, twab_rnCacheHitRN, twab_rnCacheHitOurs;
+static NSCache *twab_rnEmoteCache(void) {
+  static NSCache *c;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    c = [NSCache new];
+    c.totalCostLimit = 24 * 1024 * 1024;  // first-frame bytes; ~1,500 chat-size emotes
+  });
+  return c;
+}
+// Reload Emotes: drop our decoded copies so chat fetches the images again.
+void twab_rnEmoteCacheClear(void) { [twab_rnEmoteCache() removeAllObjects]; }
+%hook RCTImageCache
+- (void)addImageToCache:(UIImage *)image URL:(NSString *)url size:(CGSize)size scale:(CGFloat)scale
+             resizeMode:(NSInteger)resizeMode response:(NSURLResponse *)response {
+  static NSString *dir;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ dir = twab_chatEmoteImageDir(); });
+  if (response.URL.isFileURL && dir && [response.URL.path hasPrefix:dir] &&
+      ![response isKindOfClass:NSHTTPURLResponse.class]) {
+    static NSDateFormatter *fmt;
+    static dispatch_once_t fOnce;
+    dispatch_once(&fOnce, ^{
+      fmt = [NSDateFormatter new];
+      fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+      fmt.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+      fmt.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss zzz";
+    });
+    NSString *date;
+    @synchronized (fmt) { date = [fmt stringFromDate:[NSDate date]]; }
+    NSHTTPURLResponse *cacheable = [[NSHTTPURLResponse alloc] initWithURL:response.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
+        headerFields:@{@"Date": date, @"Cache-Control": @"public, max-age=86400"}];
+    if (cacheable) { response = cacheable; atomic_fetch_add(&twab_emoteCacheable, 1); }
+    // RN still read the same file up to 101 times in 3.5 min after this
+    // (2026-12-10), so keep the decoded image ourselves as well.
+    if (image && url) {
+      CGSize px = image.size;
+      NSUInteger cost = (NSUInteger)(px.width * px.height * image.scale * image.scale * 4);
+      [twab_rnEmoteCache() setObject:image forKey:url cost:cost ?: 1];
+    }
+  }
+  %orig(image, url, size, scale, resizeMode, response);
+}
+
+- (UIImage *)imageForUrl:(NSString *)url size:(CGSize)size scale:(CGFloat)scale resizeMode:(NSInteger)resizeMode {
+  UIImage *img = %orig;
+  if (!url) return img;
+  UIImage *ours = [twab_rnEmoteCache() objectForKey:url];
+  if (!ours) return img;  // not a disk-served emote
+  atomic_fetch_add(&twab_rnCacheAsked, 1);
+  if (img) { atomic_fetch_add(&twab_rnCacheHitRN, 1); return img; }
+  atomic_fetch_add(&twab_rnCacheHitOurs, 1);
+  return ours;
+}
+%end
+
 %hook RCTImageLoader
 - (id)loadImageWithURLRequest:(NSURLRequest *)request size:(CGSize)size scale:(CGFloat)scale
                       clipped:(BOOL)clipped resizeMode:(NSInteger)resizeMode priority:(NSInteger)priority
@@ -3195,6 +3670,8 @@ static CGFloat twab_layerImageShape(CALayer *layer, CGImageRef img, CGRect *unit
 // ImageAttachmentLayer; the attachment layer's frame is the text slot.
 static CGSize twab_slotTextSize(CALayer *slot);
 
+static void twab_fixZeroWidthLayers(CALayer *msl, const char *via);
+
 static void twab_replayLayerGotImage(CALayer *imgLayer, id contents) {
   static Class attCls;
   if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
@@ -3204,6 +3681,7 @@ static void twab_replayLayerGotImage(CALayer *imgLayer, id contents) {
   for (CALayer *l = imgLayer; l && k < 4; l = l.superlayer, k++)
     if ([l isKindOfClass:attCls]) { slot = l; break; }
   if (!slot) return;
+  twab_fixZeroWidthLayers(slot.superlayer, "image");
   CGRect unit = CGRectMake(0, 0, 1, 1);
   CGFloat q = twab_layerImageShape(imgLayer, (__bridge CGImageRef)contents, &unit);
   if (q <= 0) return;
@@ -3227,7 +3705,7 @@ extern NSArray<NSString *> *twab_replayEmoteIds(NSString *key);
 // Give a replay emote its real width the first time TextKit lays the line
 // out: find the line's "name: " prefix, count which emote in the message this
 // attachment is, and look it up in what Emotes.x recorded for that comment.
-static CGFloat twab_replayAttachmentRatioAt(NSString *str, NSUInteger idx, BOOL *found) {
+static CGFloat twab_replayAttachmentRatioAt(NSString *str, NSUInteger idx, BOOL *found, NSString **idOut) {
   if (idx >= str.length || [str characterAtIndex:idx] != 0xFFFC) return 0;
   if ([str rangeOfString:@"⁩"].location != NSNotFound) return 0;  // RN live chat line
   NSRange colon = [str rangeOfString:@": "];
@@ -3252,6 +3730,7 @@ static CGFloat twab_replayAttachmentRatioAt(NSString *str, NSUInteger idx, BOOL 
   NSArray<NSString *> *ids = twab_replayEmoteIds(key);
   if (!ids) return 0;
   if (found) *found = YES;
+  if (idOut && k < ids.count) *idOut = ids[k];
   return k < ids.count ? twab_wideRatioForEmoteId(ids[k]) : 0;
 }
 
@@ -3263,6 +3742,10 @@ static BOOL twab_replayIdxInMessage(NSString *str, NSUInteger idx) {
   NSRange colon = [str rangeOfString:@": "];
   return colon.location != NSNotFound && idx >= NSMaxRange(colon);
 }
+
+// On a replay NSTextAttachment: the zero-width emote's ratio (>= 1).
+static char twab_replayZeroWidthKey;
+extern BOOL twab_isZeroWidthEmoteId(NSString *fakeId);
 
 %hook NSTextAttachment
 - (CGRect)attachmentBoundsForTextContainer:(NSTextContainer *)tc proposedLineFragment:(CGRect)frag
@@ -3281,8 +3764,31 @@ static BOOL twab_replayIdxInMessage(NSString *str, NSUInteger idx) {
   NSString *str = [tc.layoutManager.textStorage.string copy];
   if (!str.length) return r;
   BOOL found = NO;
-  CGFloat q = twab_replayAttachmentRatioAt(str, idx, &found);
+  NSString *rid = nil;
+  CGFloat q = twab_replayAttachmentRatioAt(str, idx, &found, &rid);
   BOOL inMsg = twab_replayIdxInMessage(str, idx);
+  // Zero-width emote joined to the emote before it (Emotes.x put U+2060 in
+  // place of the space): 1pt slot; its image layer goes over that emote.
+  // Twitch puts its own spacing around emotes, so: only spacing characters
+  // between this emote and the one before.
+  BOOL zw = NO;
+  if (rid.length && twab_isZeroWidthEmoteId(rid)) {
+    NSMutableString *between = [NSMutableString string];
+    NSUInteger j = idx;
+    while (j > 0) {
+      unichar c = [str characterAtIndex:j - 1];
+      if (c == 0xFFFC) { zw = YES; break; }
+      if (!(c == ' ' || c == 0xFEFF || c == 0x2060 || c == 0x200B || c == 0x00A0 || c == 0x200E || c == 0x200F)) break;
+      if (between.length < 40) [between appendFormat:@"%04X ", c];
+      j--;
+    }
+    static int zwLogs;
+    if (!zw && zwLogs < 6) {
+      zwLogs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay zero-width %{public}@ in a line: %{public}s, between it and the emote before: %{public}@",
+             rid, zw ? "joined" : "after text", between.length ? between : @"nothing");
+    }
+  }
   CGRect out = r;
   if (q > 0) out.size.width = round(r.size.height * q);
   // Emote Size: emotes (26 pt; badges are 18) in the message part grow before
@@ -3292,6 +3798,16 @@ static BOOL twab_replayIdxInMessage(NSString *str, NSUInteger idx) {
     out.size.width = round(out.size.width * scale);
     out.size.height = round(r.size.height * scale);
     out.origin.y = round(r.origin.y * scale);
+  }
+  if (zw) {
+    objc_setAssociatedObject(self, &twab_replayZeroWidthKey, @(MAX(1.0, q)), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    out.size.width = 1;
+    static int logs;
+    if (logs < 4) {
+      logs++;
+      twab_featureWorked(@"combined-emotes-replay");
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay zero-width %{public}@ joined to the emote before it", rid);
+    }
   }
   // Only lock in an answer once the line is recognised (a measuring pass
   // can see the text without its "name: " prefix).
@@ -3312,13 +3828,13 @@ static id twab_ivarObj(id obj, const char *name) {
   return iv ? object_getIvar(obj, iv) : nil;
 }
 
-// Size the text left for the emote drawn by `slot`: the Nth image layer in
-// a line draws the Nth attachment (whose bounds the hook above set).
-static CGSize twab_slotTextSize(CALayer *slot) {
+// The attachment drawn by `slot`: the Nth image layer in a line draws the
+// Nth attachment (whose bounds the hook above set). `prevOut`: the one before.
+static NSTextAttachment *twab_slotAttachment(CALayer *slot, NSTextAttachment **prevOut) {
   static Class attCls;
   if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
   CALayer *msl = slot.superlayer;
-  if (!msl) return CGSizeZero;
+  if (!msl) return nil;
   NSUInteger idx = 0;
   BOOL found = NO;
   for (CALayer *l in msl.sublayers) {
@@ -3326,25 +3842,89 @@ static CGSize twab_slotTextSize(CALayer *slot) {
     if (l == slot) { found = YES; break; }
     idx++;
   }
-  if (!found) return CGSizeZero;
+  if (!found) return nil;
   id engine = twab_ivarObj(msl, "$__lazy_storage_$_layoutEngine");
   NSLayoutManager *lm = twab_ivarObj(engine, "layoutManager");
-  if (![lm isKindOfClass:NSLayoutManager.class]) return CGSizeZero;
+  if (![lm isKindOfClass:NSLayoutManager.class]) return nil;
   NSTextStorage *ts = lm.textStorage;
   __block NSUInteger n = 0;
-  __block CGSize size = CGSizeZero;
+  __block NSTextAttachment *hit = nil, *prev = nil;
   [ts enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, ts.length) options:0
               usingBlock:^(NSTextAttachment *att, NSRange r, BOOL *stop) {
     if (![att isKindOfClass:NSTextAttachment.class]) return;
-    if (n++ != idx) return;
-    size = att.bounds.size;
+    if (n++ != idx) { prev = att; return; }
+    hit = att;
     *stop = YES;
   }];
-  return size;
+  if (prevOut) *prevOut = hit ? prev : nil;
+  return hit;
+}
+
+static CGSize twab_slotTextSize(CALayer *slot) {
+  NSTextAttachment *att = twab_slotAttachment(slot, NULL);
+  return att ? att.bounds.size : CGSizeZero;
+}
+
+// Zero-width emotes: Twitch places each emote layer at its slot with its
+// own square size, and doesn't place the line's layers again after the
+// zero-width one got its 1pt slot. So after anything touches a line's
+// layers, move each zero-width emote's layer over the emote before it.
+static BOOL twab_fixingZeroWidth;
+
+static void twab_fixZeroWidthLayers(CALayer *msl, const char *via) {
+  if (!msl || twab_fixingZeroWidth) return;
+  static Class attCls;
+  if (!attCls) attCls = objc_getClass("_TtC6Twitch20ImageAttachmentLayer");
+  id engine = twab_ivarObj(msl, "$__lazy_storage_$_layoutEngine");
+  NSLayoutManager *lm = twab_ivarObj(engine, "layoutManager");
+  if (![lm isKindOfClass:NSLayoutManager.class]) return;
+  NSTextStorage *ts = lm.textStorage;
+  NSMutableArray<NSTextAttachment *> *atts = [NSMutableArray array];
+  __block BOOL any = NO;
+  [ts enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, ts.length) options:0
+              usingBlock:^(NSTextAttachment *att, NSRange r, BOOL *stop) {
+    if (![att isKindOfClass:NSTextAttachment.class]) return;
+    [atts addObject:att];
+    if (objc_getAssociatedObject(att, &twab_replayZeroWidthKey)) any = YES;
+  }];
+  if (!any) return;
+  NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+  for (CALayer *l in msl.sublayers) if ([l isKindOfClass:attCls]) [layers addObject:l];
+  if (layers.count != atts.count) {
+    static int countLogs;
+    if (layers.count && countLogs < 4) {
+      countLogs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay zero-width: %lu emote layers for %lu attachments (%{public}s), left alone",
+             (unsigned long)layers.count, (unsigned long)atts.count, via);
+    }
+    return;
+  }
+  for (NSUInteger i = 1; i < atts.count; i++) {
+    NSNumber *zq = objc_getAssociatedObject(atts[i], &twab_replayZeroWidthKey);
+    if (!zq) continue;
+    CGRect base = layers[i - 1].frame;
+    if (base.size.width <= 3 || base.size.height <= 3) continue;
+    CGFloat zh = base.size.height, zw = round(zh * zq.doubleValue);
+    CGRect f = CGRectMake(round(CGRectGetMidX(base) - zw / 2.0), round(CGRectGetMidY(base) - zh / 2.0), zw, zh);
+    if (CGRectEqualToRect(layers[i].frame, f)) continue;
+    twab_fixingZeroWidth = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layers[i].frame = f;
+    [CATransaction commit];
+    twab_fixingZeroWidth = NO;
+    static int logs;
+    if (logs < 4) {
+      logs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay zero-width layer placed over %.0fx%.0f emote (%{public}s)",
+             base.size.width, base.size.height, via);
+    }
+  }
 }
 
 %hook _TtC6Twitch20ImageAttachmentLayer
 - (void)setFrame:(CGRect)frame {
+  if (twab_fixingZeroWidth) { %orig; return; }
   CGFloat h = frame.size.height;
   CGSize want = h > 16 ? twab_slotTextSize((CALayer *)self) : CGSizeZero;
   BOOL wider = want.width > frame.size.width + 0.5 && want.width > want.height * 1.15 &&
@@ -3362,9 +3942,17 @@ static CGSize twab_slotTextSize(CALayer *slot) {
     [CATransaction setDisableActions:YES];
     %orig(frame);
     [CATransaction commit];
-    return;
+  } else {
+    %orig;
   }
+  twab_fixZeroWidthLayers(((CALayer *)self).superlayer, "frame");
+}
+%end
+
+%hook _TtC6Twitch18MessageStringLayer
+- (void)layoutSublayers {
   %orig;
+  twab_fixZeroWidthLayers((CALayer *)self, "layout");
 }
 %end
 
@@ -3404,7 +3992,7 @@ static NSURL *twab_webURLFromAppLink(NSURL *url) {
 static void twab_openWebLink(id delegate, UIScene *scene, NSURL *web) {
   NSUserActivity *activity = [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
   activity.webpageURL = web;
-  os_log(OS_LOG_DEFAULT, "[TWAB-Links] opening %{public}@", web.absoluteString);
+  os_log(OS_LOG_DEFAULT, "[TWAB-Links] opening a %{public}@ link", web.host ?: @"?");
   if ([delegate respondsToSelector:@selector(scene:continueUserActivity:)])
     [(id<UISceneDelegate>)delegate scene:scene continueUserActivity:activity];
 }
@@ -3438,7 +4026,7 @@ static void twab_openWebLink(id delegate, UIScene *scene, NSURL *web) {
 // Block ads in following tab.
 // All init variants are listed; Logos silently skips selectors that don't exist.
 
-%hook _TtC6Twitch23FollowingViewController
+%hook _TtC6Twitch23FollowingViewController  // twab-compat: optional (viewDidLayoutSubviews below is the backstop)
 
 static void twab_clearFollowingAds(id self) {
   Ivar headlinerManagerIvar = class_getInstanceVariable(object_getClass(self), "headlinerManager");
@@ -3489,7 +4077,7 @@ static void twab_clearFollowingAds(id self) {
 %end
 
 %hook _TtC6Twitch27HeadlinerFollowingAdManager
-+ (instancetype)shared {
++ (instancetype)shared { // twab-compat: optional (Swift static on 32.x; the Following viewDidLayoutSubviews backstop clears ads)
   if (![tweakDefaults boolForKey:TWABKeyAdBlockEnabled]) return %orig;
   _TtC6Twitch27HeadlinerFollowingAdManager *shared = %orig;
   if (shared) {
@@ -3503,12 +4091,12 @@ static void twab_clearFollowingAds(id self) {
 
 // Block update prompt (TWAppUpdatePrompt on ≤31.x, Swift VC on 32.x+)
 
-%hook TWAppUpdatePrompt
+%hook TWAppUpdatePrompt  // twab-compat: optional
 + (void)startMonitoringSavantSettingsToShowPromptIfNeeded {
 }
 %end
 
-%hook _TtC6Twitch29AppUpdatePromptViewController
+%hook _TtC6Twitch29AppUpdatePromptViewController  // twab-compat: optional
 - (void)viewDidLoad {
   %orig;
   [(UIViewController *)self dismissViewControllerAnimated:NO completion:nil];
@@ -3675,6 +4263,7 @@ extern NSString *twab_screenSummary(void);
             twab_tabBarController = (UITabBarController *)self;
             NSMutableArray *kept = [vcs mutableCopy];
             [kept removeObjectAtIndex:i];
+            twab_featureWorked(@"hide-create-tab");
             os_log(OS_LOG_DEFAULT, "[TWAB-Declutter] removed Create tab (position %lu of %lu)",
                    (unsigned long)i, (unsigned long)vcs.count);
             vcs = kept;
@@ -3689,7 +4278,7 @@ extern NSString *twab_screenSummary(void);
 }
 // A real tab tap — from here on the user is in charge. Not every tab bar calls
 // this (it was missed on 32.3), so the touch itself is watched for below too.
-- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
+- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item { // twab-compat: optional (the touch watcher below is the backstop)
     twab_userPickedTab = YES;
     %orig;
 }
@@ -3714,8 +4303,68 @@ extern NSString *twab_screenSummary(void);
 }
 %end
 
+// ─── Combined emotes on the emote card ──────────────────────────────────────
+// Live chat (replay has no emote cards). As the finger goes down on a
+// combined emote (base or the zero-width one on top), note which zero-width
+// emotes are drawn on the base; EmoteCard.m uses that if the card opens for
+// any of them.
+extern void twab_emoteCardNoteTap(NSString *baseId, NSArray<NSString *> *overlayIds);
+
+static NSString *twab_wrapperEmoteId(UIView *v) {
+  NSString *aid = v.accessibilityIdentifier;
+  return [aid hasPrefix:@"chat-emote-wrapper-"] ? [aid substringFromIndex:19] : nil;
+}
+
+// Live chat: the wrapper touched, and the zero-width wrappers right after it.
+static BOOL twab_noteLiveChatTap(UIView *hit) {
+  UIView *w = hit;
+  for (int k = 0; k < 6 && w && !twab_wrapperEmoteId(w); k++) w = w.superview;
+  NSString *wid = twab_wrapperEmoteId(w);
+  if (!wid) return NO;
+  UIView *line = w.superview;
+  UIView *base = w;
+  if (twab_isZeroWidthEmoteId(wid)) {
+    base = nil;
+    CGFloat tol = MAX(4, w.frame.size.height * 0.6), best = tol;
+    for (UIView *s in line.subviews) {
+      if (s == w || !twab_wrapperEmoteId(s) || s.frame.size.width <= 3) continue;
+      CGFloat gap = CGRectGetMinX(w.frame) - CGRectGetMaxX(s.frame);
+      if (gap < -2 || fabs(gap) >= best || fabs(CGRectGetMidY(s.frame) - CGRectGetMidY(w.frame)) > s.frame.size.height / 2) continue;
+      base = s;
+      best = fabs(gap);
+    }
+    if (!base) return YES;
+  }
+  NSMutableArray *zw = [NSMutableArray array];
+  CGFloat edge = CGRectGetMaxX(base.frame), tol = MAX(4, base.frame.size.height * 0.6);
+  NSArray *sorted = [line.subviews sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+    return [@(CGRectGetMinX(a.frame)) compare:@(CGRectGetMinX(b.frame))];
+  }];
+  for (UIView *s in sorted) {
+    NSString *sid = twab_wrapperEmoteId(s);
+    if (s == base || !sid || !twab_isZeroWidthEmoteId(sid)) continue;
+    if (fabs(CGRectGetMidY(s.frame) - CGRectGetMidY(base.frame)) > base.frame.size.height / 2) continue;
+    CGFloat gap = CGRectGetMinX(s.frame) - edge;
+    if (gap < -2 || gap > tol) continue;
+    [zw addObject:sid];
+    edge = MAX(edge, CGRectGetMaxX(s.frame) > edge + 3 ? CGRectGetMaxX(s.frame) : edge);
+  }
+  twab_emoteCardNoteTap(twab_wrapperEmoteId(base), zw);
+  return YES;
+}
+
+static void twab_noteEmoteTap(UIWindow *window, UIEvent *event) {
+  if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return;
+  for (UITouch *t in event.allTouches) {
+    if (t.phase != UITouchPhaseBegan) continue;
+    twab_noteLiveChatTap(t.view);
+    break;
+  }
+}
+
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeTouches) twab_noteEmoteTap((UIWindow *)self, event);
     if (!twab_launchTouched && event.type == UIEventTypeTouches) {
         for (UITouch *t in event.allTouches)
             if (t.phase == UITouchPhaseBegan) { twab_launchTouched = YES; break; }
@@ -3852,14 +4501,32 @@ static void twab_homeSubTabLayout(id self) {
     twab_applyHomeSubTab(self, [NSString stringWithFormat:@"layout %d", attempts]);
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // RN builds the page strip about a second after launch, after these
+        // layout passes; the old checks at +0.5 / +1.5 s showed Live for up
+        // to a second first. Look every 50 ms for the first 3 s: the strip
+        // can start on the wanted page and be moved to Live by Twitch a
+        // moment later, so "already there" doesn't end the watch. One more
+        // check at 4.5 s in case Twitch moves it back later (issue #29).
         __weak id weakSelf = self;
-        for (NSNumber *ms in @[@500, @1500, @3000]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms.longLongValue * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{
-                id strong = weakSelf;
-                if (strong) twab_applyHomeSubTab(strong, [NSString stringWithFormat:@"+%@ms", ms]);
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+        __block dispatch_source_t keep = timer;
+        dispatch_source_set_event_handler(timer, ^{
+            id strong = weakSelf;
+            int ms = (int)((CFAbsoluteTimeGetCurrent() - start) * 1000);
+            if (strong && ms <= 3000) {
+                twab_applyHomeSubTab(strong, [NSString stringWithFormat:@"+%dms", ms]);
+                return;
+            }
+            dispatch_source_cancel(keep);
+            keep = nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                id s2 = weakSelf;
+                if (s2) twab_applyHomeSubTab(s2, @"recheck +4500ms");
             });
-        }
+        });
+        dispatch_resume(timer);
     });
 }
 
@@ -4183,18 +4850,6 @@ static void twab_handleAdFree(void) {
 %end
 
 
-// Logs a hooked Twitch class that's missing from this Twitch version. Twitch
-// renames Swift classes between versions and Logos silently skips a %hook
-// whose class is gone, so this is the signal that a feature needs updating.
-static void twab_checkClass(const char *name) {
-  if (!objc_getClass(name)) {
-    os_log_error(OS_LOG_DEFAULT,
-        "[TWAB] missing hook target: %{public}s (Twitch likely renamed it)",
-        name);
-  }
-}
-
-
 %ctor {
   // Ping proxies early so the first stream usually has a verdict to use, and
   // start the background health checks that pick between them.
@@ -4256,33 +4911,16 @@ static void twab_checkClass(const char *name) {
   }
   assetResourceLoaderDelegate = [[TWAdBlockAssetResourceLoaderDelegate alloc] init];
 
-  // Surface silently-skipped %hook blocks into the diagnostics registry.
-  twab_checkClass("_TtC6Twitch25AccountMenuViewController");
-  twab_checkClass("_TtC6Twitch23FollowingViewController");
-  twab_checkClass("_TtC6Twitch27HeadlinerFollowingAdManager");
-  twab_checkClass("TWAppUpdatePrompt");
-  twab_checkClass("_TtC6Twitch29AppUpdatePromptViewController");
-  twab_checkClass("_TtC6Twitch16TabBarController");
-  twab_checkClass("_TtC6Twitch20BrowseViewController");
-  twab_checkClass("_TtC6Twitch30DiscoveryFeedTabViewController");
-  twab_checkClass("_TtC6Twitch38DiscoveryFeedRNContainerViewController");
-  twab_checkClass("_TtC6Twitch41DiscoveryFeedShelfContainerViewController");
-  // Evolve "Live" feed VC — not hooked today, but its presence confirms the
-  // feed whose max-watchtime limit we neutralize and where feed display ads
-  // live (candidate ivar for a future block: adStateManager).
-  twab_checkClass("_TtC6Twitch24EvolveFeedViewController");
-  // Chat input bar + Twitch's emote button — the 3rd-party emote picker
-  // button (EmotePicker.x) is inserted beside the latter.
-  twab_checkClass("_TtC6Twitch13ChatInputView");
-  twab_checkClass("_TtC6Twitch27ChatInputViewEmoticonButton");
-  // Either of the two URLSession client classes is enough — Twitch ships one
-  // or the other per version. Record as a single combined entry.
+  // Hooked classes and methods are checked against this Twitch by TWABCompat.m
+  // (list generated from the sources at build time).
   // React Native feed prefetch bridge (31.x) — see twab_hookFeedPreload.
   twab_hookFeedPreload();
+  // Both are marked optional in the hook list (Twitch ships one or the
+  // other), so the one-of-two rule is checked here.
   BOOL urlClientPresent = objc_getClass("_TtC9TwitchKit18TKURLSessionClient") ||
                           objc_getClass("_TtC6Apollo16URLSessionClient");
   if (!urlClientPresent) {
     os_log_error(OS_LOG_DEFAULT,
-        "[TWAB] missing hook target: neither TKURLSessionClient nor Apollo.URLSessionClient");
+        "[TWAB-Compat] MISSING: neither TKURLSessionClient nor Apollo.URLSessionClient (native GQL responses aren't edited)");
   }
 }

@@ -1,3 +1,4 @@
+#import "TWABCompat.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -305,6 +306,7 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
     BOOL first;
     NSString *summary = [NSString stringWithFormat:@"%@|%lu|%lu", where, (unsigned long)restored, (unsigned long)keptMuted];
     @synchronized (reported) { first = ![reported containsObject:summary]; if (first) [reported addObject:summary]; }
+    if (restored) twab_featureWorked(@"unmute-vods");
     if (first)
         os_log(OS_LOG_DEFAULT, "[TWAB-Unmute] %{public}@: %lu muted segments, sound restored on %lu, %lu stay muted (%lu not answered in time)%{public}s",
                where, (unsigned long)indexes.count, (unsigned long)restored, (unsigned long)keptMuted,

@@ -2,6 +2,7 @@
 #import "TWABProxyAuthDelegate.h"
 #import "NSURLSession+TwitchAdBlock.h"
 #import "SettingsKeys.h"
+#import "TWABRemoteProxies.h"
 #import <os/log.h>
 #import <float.h>
 
@@ -186,6 +187,8 @@ static BOOL twab_isProxyFailure(NSError *error) {
 void twab_proxyPoolReportResult(NSString *address, NSError *error) {
     if (!address.length) return;
     if (error && !twab_isProxyFailure(error)) return;
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorUserAuthenticationRequired)
+        twab_remoteProxiesLoginRejected();
     dispatch_async(twab_poolQueue(), ^{
         TWABProxyState *s = twab_stateFor(address);
         if (!error) {
@@ -231,7 +234,8 @@ static void twab_checkOne(NSString *address, void (^done)(TWABCheckResult result
     NSDate *start = [NSDate date];
     [[session dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
         double latency = -start.timeIntervalSinceNow;
-        if (!err && [resp isKindOfClass:NSHTTPURLResponse.class]) done(TWABCheckUp, latency);
+        if (auth.loginRejected) done(TWABCheckDown, latency);  // wrong login: down, not "unknown"
+        else if (!err && [resp isKindOfClass:NSHTTPURLResponse.class]) done(TWABCheckUp, latency);
         else if (twab_isProxyFailure(err) || !err) done(TWABCheckDown, latency);
         else done(TWABCheckUnknown, latency);
     }] resume];
@@ -247,6 +251,8 @@ void twab_proxyPoolCheckNow(NSArray<NSString *> *addresses,
     }
     dispatch_group_t group = dispatch_group_create();
     __block NSUInteger online = 0;
+    // One summary line per round instead of one per server.
+    NSMutableArray<NSString *> *results = [NSMutableArray array];
     for (NSString *address in addresses) {
         dispatch_group_enter(group);
         twab_checkOne(address, ^(TWABCheckResult result, double latency) {
@@ -270,13 +276,18 @@ void twab_proxyPoolCheckNow(NSArray<NSString *> *addresses,
                         twab_proxyPoolCheckNow(@[ address ], nil);
                     });
                 }
-                os_log(OS_LOG_DEFAULT, "[TWAB-Pool] check #%lu result=%ld %.0fms",
-                       (unsigned long)twab_indexOf(addresses, address), (long)result, latency * 1000);
+                @synchronized (results) {
+                    [results addObject:[NSString stringWithFormat:@"#%lu %@", (unsigned long)twab_indexOf(addresses, address),
+                        result == TWABCheckUp ? [NSString stringWithFormat:@"up %.0fms", latency * 1000]
+                                              : result == TWABCheckDown ? @"down" : @"unknown"]];
+                }
                 dispatch_group_leave(group);
             });
         });
     }
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        os_log(OS_LOG_DEFAULT, "[TWAB-Pool] checked %lu: %{public}@", (unsigned long)total,
+               [[results sortedArrayUsingSelector:@selector(localizedStandardCompare:)] componentsJoinedByString:@", "]);
         if (completion) completion(online, total);
     });
 }

@@ -2,7 +2,7 @@ ifeq ($(SIDELOADED),1)
 MODULES = jailed
 endif
 
-PACKAGE_VERSION = 0.1.32
+PACKAGE_VERSION = 0.1.33
 ifdef APP_VERSION
   PACKAGE_VERSION := $(APP_VERSION)-$(PACKAGE_VERSION)
 endif
@@ -28,3 +28,8 @@ ifeq ($(SIDELOADED),1)
 endif
 
 include $(THEOS_MAKE_PATH)/tweak.mk
+
+# TWABHookList.h: every %hook class/method and the GQL operations the code
+# relies on, checked against the running Twitch (TWABCompat.m).
+before-all::
+	@python3 gen_hooklist.py $($(TWEAK_NAME)_FILES)

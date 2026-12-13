@@ -7,3 +7,8 @@ CHANGELOG.technical.md
 proxies.local.txt
 Secrets.h
 proxies.key
+proxy6.key
+tools/ios-monitor/logs/
+tools/ios-monitor/screenshots/
+tools/__pycache__/
+tools/ios-monitor/*.err

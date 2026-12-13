@@ -1,5 +1,6 @@
 #import "TWABProxyAuthDelegate.h"
 #import "TWABProxyPool.h"
+#import "TWABRemoteProxies.h"
 #import <objc/runtime.h>
 #import <stdatomic.h>
 
@@ -55,6 +56,18 @@ static id twab_taskForInner(NSURLSessionTask *task) {
 didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
  completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))ch {
     if (challenge.protectionSpace.isProxy && self.proxyUser.length) {
+        // Asked again after we answered: the proxy refused this login (it was
+        // rotated). Fail fast instead of repeating it, bench this server, and
+        // pick up the new logins from the server list.
+        if (challenge.previousFailureCount > 0) {
+            self.loginRejected = YES;
+            if (self.proxyAddress)
+                twab_proxyPoolReportResult(self.proxyAddress,
+                    [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorUserAuthenticationRequired userInfo:nil]);
+            twab_remoteProxiesLoginRejected();
+            ch(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+            return;
+        }
         ch(NSURLSessionAuthChallengeUseCredential,
            [NSURLCredential credentialWithUser:self.proxyUser
                                       password:self.proxyPass ?: @""

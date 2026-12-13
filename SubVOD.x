@@ -1,3 +1,4 @@
+#import "TWABCompat.h"
 #import "JSONDig.h"
 #import <Foundation/Foundation.h>
 #import <os/log.h>
@@ -189,6 +190,7 @@ static BOOL twab_vodMetadata(NSString *vodId, NSString **cdnBase, NSString **bro
         id errors = [j isKindOfClass:NSDictionary.class] ? j[@"errors"] : nil;
         id first = [errors isKindOfClass:NSArray.class] && [errors count] ? errors[0] : nil;
         id msg = [first isKindOfClass:NSDictionary.class] ? first[@"message"] : nil;
+        if (!msg) twab_featureWorked(@"sub-only-vods");
         os_log(OS_LOG_DEFAULT, "[TWAB-SubVOD] %{public}@ metadata: %{public}@", vodId,
                !body ? @"no answer in 8 s" : msg ? [NSString stringWithFormat:@"error %@", msg] : @"video is null");
         return NO;

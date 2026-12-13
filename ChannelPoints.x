@@ -5,6 +5,7 @@
 // Uses headers stashed from passing GQL requests (Authorization,
 // client-integrity, etc.) so no credentials are stored.
 
+#import "TWABCompat.h"
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 #import "ChannelPoints.h"
@@ -82,8 +83,8 @@ static void twab_sendClaim(NSString *claimID, NSString *channelID) {
     }
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 
-    os_log(OS_LOG_DEFAULT, "[TWAB-Points] claiming bonus claimID=%{public}@ channel=%{public}@",
-           claimID, channelID);
+    twab_featureWorked(@"auto-claim-points");
+    os_log(OS_LOG_DEFAULT, "[TWAB-Points] claiming bonus");
 
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -98,8 +99,10 @@ static void twab_sendClaim(NSString *claimID, NSString *channelID) {
                 snippet = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
                                                 encoding:NSUTF8StringEncoding] ?: @"(not UTF-8)";
             }
-            os_log(OS_LOG_DEFAULT, "[TWAB-Points] claim response %ld: %{public}@",
-                   (long)http.statusCode, snippet);
+            // Status and outcome only: the body holds your points balance.
+            BOOL claimed = [snippet containsString:@"\"claim\""] && ![snippet containsString:@"\"error\""];
+            os_log(OS_LOG_DEFAULT, "[TWAB-Points] claim response %ld: %{public}s",
+                   (long)http.statusCode, claimed ? "claimed" : "not claimed");
         }];
     [task resume];
 }
@@ -176,13 +179,11 @@ void twab_pointsCheckResponse(NSData *data, NSURLRequest *request) {
     if (!channelID.length) channelID = twab_extractAfter(text, @"channel_id\":\"");
 
     if (!channelID.length) {
-        os_log(OS_LOG_DEFAULT, "[TWAB-Points] found claim=%{public}@ but no channelID in chunk",
-               claimID);
+        os_log(OS_LOG_DEFAULT, "[TWAB-Points] found a bonus but no channel in the response");
         return;
     }
 
-    os_log(OS_LOG_DEFAULT, "[TWAB-Points] found claim=%{public}@ channel=%{public}@",
-           claimID, channelID);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Points] found a bonus to claim");
     twab_claimIfNew(claimID, channelID);
 }
 
@@ -217,8 +218,7 @@ static void twab_parseClaimFromFrame(NSString *frame) {
     NSString *channelID = claimObj[@"channel_id"];
     if (!claimID.length || !channelID.length) return;
 
-    os_log(OS_LOG_DEFAULT, "[TWAB-Points] socket claim-available claim=%{public}@ channel=%{public}@",
-           claimID, channelID);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Points] socket says a bonus is available");
     twab_claimIfNew(claimID, channelID);
 }
 

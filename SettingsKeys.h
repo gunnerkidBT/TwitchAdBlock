@@ -36,6 +36,10 @@ extern NSString *const TWABKeyRecentEmotes;
 // 7TV button in the chat bar (native chat) is hidden. Long-pressing
 // Twitch's emote button still opens the 7TV picker.
 extern NSString *const TWABKeyHidePickerButton;
+// BOOL - when YES, animated 7TV emotes in the emote picker stay on their still
+// frame instead of being upgraded to the animated file once scrolling settles.
+// The still is about 1/50th the size. Default NO; read when the picker opens.
+extern NSString *const TWABKeyPickerStillEmotes;
 // BOOL - when YES, chat keeps messages a moderator deleted (CLEARMSG) and the
 // messages of users who were timed out / banned (CLEARCHAT), and shows a
 // system line saying what happened instead. Default NO.

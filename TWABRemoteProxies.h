@@ -17,5 +17,10 @@ void twab_remoteProxiesStart(void);
 // when the app was built without Secrets.h.
 NSArray<NSDictionary *> *twab_builtinProxyEntries(void);
 
+// A proxy refused its login (passwords were rotated). Fetches the list right
+// away, past GitHub's cache, instead of waiting for the next launch. At most
+// once every 2 minutes, so a proxy that's simply misconfigured can't loop.
+void twab_remoteProxiesLoginRejected(void);
+
 // When the list was last fetched successfully, or nil.
 NSDate *twab_remoteProxiesUpdated(void);

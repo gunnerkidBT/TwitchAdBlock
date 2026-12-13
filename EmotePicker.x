@@ -12,7 +12,11 @@
 // -[UITextView insertText:] so Twitch's textView delegate sees it as normal
 // typing (send button / char counter update as usual).
 
+#import "TWABCompat.h"
+#import "TWABLogTools.h"
+#import "TWABCacheTrim.h"
 #import <UIKit/UIKit.h>
+#import <stdatomic.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -21,6 +25,7 @@
 extern NSUserDefaults *tweakDefaults;
 extern NSArray<NSDictionary *> *twab_pickerEmotes(void);
 extern NSURL *twab_pickerImageURL(NSDictionary *emote);
+extern NSURL *twab_pickerStillImageURL(NSDictionary *emote);
 
 static const NSUInteger TWAB_MAX_RECENT_EMOTES = 24;
 
@@ -31,7 +36,9 @@ static NSCache<NSURL *, UIImage *> *twab_thumbCache(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         c = [NSCache new];
-        c.countLimit = 1500;  // big 7TV sets pass 900; bytes are capped below
+        // Big 7TV sets pass 900, and an animated emote can hold both its still
+        // and its animated form; bytes are capped below.
+        c.countLimit = 3000;
         // Animated thumbnails hold every frame; cap by decoded bytes too.
         c.totalCostLimit = 48 * 1024 * 1024;
     });
@@ -47,63 +54,582 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost);
 // load was never retried. Thumbnails now come from their own session with a
 // disk cache (reopening is a cache hit even after the memory cache is
 // emptied), one load per URL however many cells want it, and one retry.
+// Several sessions, used in turn. One session talks to cdn.7tv.app over a
+// single HTTP/2 connection, so all 48 downloads shared it and one slow packet
+// on Wi-Fi held them all up (2.8 s average, timeouts at 15 s, while the same
+// 96 emotes took 0.8 s each over separate connections). Each session keeps
+// its own connection.
+static const NSUInteger TWAB_THUMB_LANES = 4;
+
 static NSURLSession *twab_thumbSession(void) {
-    static NSURLSession *session;
+    static NSArray<NSURLSession *> *sessions;
+    static _Atomic unsigned int next;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        NSString *dir = [caches stringByAppendingPathComponent:@"TwitchAdBlock/picker_thumbs"];
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-        cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:4 * 1024 * 1024
-                                                     diskCapacity:150 * 1024 * 1024
-                                                     directoryURL:[NSURL fileURLWithPath:dir]];
-        cfg.requestCachePolicy = NSURLRequestReturnCacheDataElseLoad;  // CDN images never change
-        cfg.HTTPMaximumConnectionsPerHost = 6;
-        // Loads wait their turn for a connection; don't count that as a stall.
-        cfg.timeoutIntervalForRequest = 120;
-        session = [NSURLSession sessionWithConfiguration:cfg];
+        NSMutableArray *m = [NSMutableArray array];
+        for (NSUInteger i = 0; i < TWAB_THUMB_LANES; i++) {
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.URLCache = nil;  // twab_thumbFile keeps them instead
+            cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+            cfg.HTTPMaximumConnectionsPerHost = 48 / TWAB_THUMB_LANES;  // 48 = TWAB_THUMB_SLOTS
+            // Time out only when no data arrives for 10 s. A 15 s limit on the
+            // whole download cut off ones still coming in on a slow connection
+            // (2 Mbps, verified: a 54 KB animated thumb shared with a dozen
+            // others takes longer than that), and they started over from
+            // nothing. Slots never exceed the connections allowed below, so
+            // a load doesn't sit waiting for one. A backup request still
+            // starts after 4 s while downloads aren't struggling.
+            // 30, not 10: on a saturated connection several downloads share
+            // one HTTP/2 connection and the server sends them in turn, so a
+            // waiting one can see no bytes for 10+ s without being stuck
+            // (verified 2 Mbps test: 10 s idle timeouts restarted downloads).
+            cfg.timeoutIntervalForRequest = 30;
+            cfg.timeoutIntervalForResource = 120;
+            [m addObject:[NSURLSession sessionWithConfiguration:cfg]];
+        }
+        sessions = m;
     });
-    return session;
+    return sessions[atomic_fetch_add(&next, 1) % TWAB_THUMB_LANES];
 }
 
-static void twab_fetchThumb(NSURL *url, int attempt, void (^done)(UIImage *img)) {
-    [[twab_thumbSession() dataTaskWithURL:url
-                       completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 200;
-        NSUInteger cost = 0;
-        // ImageIO first (handles animated GIF); UIImage as a fallback for
-        // anything ImageIO can't open.
-        UIImage *img = (d.length && status < 400) ? (twab_decodeThumb(d, &cost) ?: [UIImage imageWithData:d]) : nil;
-        if (img) {
-            [twab_thumbCache() setObject:img forKey:url cost:cost];
-        } else if (attempt == 0 && status < 400) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ twab_fetchThumb(url, 1, done); });
-            return;
+// Thumbnails on disk, one file per URL (like TwitchUnblock's emote cache).
+// The system URL cache could drop entries or skip storing them (7TV sends
+// max-age=10); emote images never change. Kept up to 200 MB / 30 days unused
+// (TWABCacheTrim.m); reading one marks it used.
+static NSString *twab_thumbDir(void) {
+    static NSString *dir;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dir = twab_pickerThumbDir();  // size and age limits: TWABCacheTrim.m
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            // The old system-cache folder (up to 150 MB) isn't used any more.
+            NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+            [NSFileManager.defaultManager removeItemAtPath:[caches stringByAppendingPathComponent:@"TwitchAdBlock/picker_thumbs"] error:nil];
+        });
+    });
+    return dir;
+}
+
+static NSString *twab_thumbFile(NSURL *url) {
+    uint64_t h = 1469598103934665603ULL;  // FNV-1a
+    for (const char *c = url.absoluteString.UTF8String; c && *c; c++) { h ^= (uint8_t)*c; h *= 1099511628211ULL; }
+    return [twab_thumbDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx", h]];
+}
+
+// Recently failed URLs (dead or removed emotes): not asked for again for
+// 5 minutes, instead of on every scroll past. Main thread.
+static NSMutableDictionary<NSURL *, NSDate *> *twab_thumbFailedAt(void);
+
+// Reload Emotes: forget decoded thumbnails and recent failures too, or the
+// picker keeps showing what it had in memory until Twitch is closed.
+void twab_pickerClearMemory(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [twab_thumbCache() removeAllObjects];
+        [twab_thumbFailedAt() removeAllObjects];
+    });
+}
+
+static NSMutableDictionary<NSURL *, NSDate *> *twab_thumbFailedAt(void) {
+    static NSMutableDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+
+static BOOL twab_thumbRecentlyFailed(NSURL *url) {
+    NSDate *at = twab_thumbFailedAt()[url];
+    if (!at) return NO;
+    if (-at.timeIntervalSinceNow < 300) return YES;
+    [twab_thumbFailedAt() removeObjectForKey:url];
+    return NO;
+}
+
+// Issue #34: on a channel with ~1000 emotes the picker stopped filling in.
+// First every thumbnail scrolled past queued a load that was never dropped,
+// so the ones on screen waited behind hundreds; then cancelling loads on
+// scroll threw away half-finished downloads (a 7TV thumbnail takes 0.5-3.5 s
+// when its CDN hasn't cached it), so while scrolling almost nothing finished.
+// Now at most TWAB_THUMB_SLOTS load at once, newest request first; a load
+// still waiting is dropped when nothing shows it any more, but one already
+// downloading always finishes (it lands in the disk cache for next time).
+@interface TWABThumbLoad : NSObject
+@property (nonatomic, strong) NSHashTable *owners;     // cells showing this URL
+@property (nonatomic, strong) NSMutableArray *callbacks;
+@property (nonatomic) BOOL started;
+@property (nonatomic) int attempt;
+@property (nonatomic) BOOL lastTimedOut;  // last try timed out (retry the same 1x, not 2x)
+@property (nonatomic) CFAbsoluteTime startTime;
+@property (nonatomic) CFAbsoluteTime netStartTime;  // this download began (not counting time in line)
+@property (nonatomic) BOOL onNetwork;  // holds a download slot (not a disk read)
+// Asked for ahead of time (rows just below the screen), not shown yet.
+// Doesn't count as shown: the picker itself used to be its owner, and it
+// stays open, so loads flicked past were never dropped or stopped and
+// filled every slot while the rows on screen waited (2026-12-12).
+@property (nonatomic) BOOL prefetched;
+// Stops a running download (thread-safe; its completion is then ignored).
+// NO if it had already finished (its result is on the way).
+@property (atomic, copy) BOOL (^cancelDownload)(void);
+@end
+@implementation TWABThumbLoad
+@end
+
+static const NSUInteger TWAB_THUMB_SLOTS = 48;
+// Saved copies are read in their own lane. They used to wait for the same
+// slots as downloads, so when 7TV stalled (issue #34, iPhone SE: 210 failed,
+// downloads holding slots up to 15 s) thumbnails already on the phone took
+// seconds to refill while scrolling.
+static const NSUInteger TWAB_THUMB_DISK_SLOTS = 16;
+// Download slots start at 8 and double after each round of successes until
+// they reach 48 or a download times out; after a timeout they halve and grow
+// back one per round. Starting at 48 on a 2 Mbps connection (simulated,
+// 2026-12-12) timed out the whole first batch at once before the cut could
+// help. Backup requests only at the full 48.
+static const NSUInteger TWAB_THUMB_MIN_SLOTS = 4;
+static NSUInteger twab_thumbNetLimit = TWAB_THUMB_MIN_SLOTS;  // main thread
+static BOOL twab_thumbSlowStart = YES;                          // main thread
+static _Atomic BOOL twab_thumbNetStruggling = YES;
+static NSUInteger twab_thumbDiskRunning, twab_thumbSlotCuts;
+
+static NSMutableDictionary<NSURL *, TWABThumbLoad *> *twab_thumbLoads(void) {
+    static NSMutableDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
+
+// Waiting URLs, oldest first (taken from the end: newest first).
+static NSMutableArray<NSURL *> *twab_thumbQueue(void) {
+    static NSMutableArray *a;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ a = [NSMutableArray array]; });
+    return a;
+}
+
+// Not saved on the phone: waiting for a download slot, newest last.
+static NSMutableArray<NSURL *> *twab_thumbNetQueue(void) {
+    static NSMutableArray *a;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ a = [NSMutableArray array]; });
+    return a;
+}
+
+static NSUInteger twab_thumbRunning, twab_thumbLoaded, twab_thumbFailed, twab_thumbDropped, twab_thumbPeakWait, twab_thumbFromDisk;
+static double twab_thumbTotalMs, twab_thumbSlowestMs, twab_thumbNetMs, twab_thumbDecodeMs;
+static _Atomic unsigned long twab_thumbCancelled;  // downloads stopped after scrolling past (slow connection)
+static _Atomic unsigned long twab_thumbBackups, twab_thumbBackupWins;  // backup requests started / that arrived first
+static NSUInteger twab_thumbStillsShown;
+// Setting: animated emotes stay on their still frame. Read when the picker
+// opens, so a change mid-scroll can't leave half the grid switched.
+static BOOL twab_pickerStillsOnly;
+
+static void twab_logThumbStats(NSString *when) {
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] stills %lu shown", (unsigned long)twab_thumbStillsShown);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] thumbnails %{public}@: %lu loaded (%lu from disk; avg %.0f ms: download %.0f, decode %.0f; slowest %.0f ms), %lu failed, %lu dropped (scrolled past before starting), %lu downloading, %lu waiting (peak %lu), %lu stopped after scrolling past, %lu backup requests (%lu came first)",
+           when, (unsigned long)twab_thumbLoaded, (unsigned long)twab_thumbFromDisk, twab_thumbLoaded ? twab_thumbTotalMs / twab_thumbLoaded : 0,
+           twab_thumbLoaded ? twab_thumbNetMs / twab_thumbLoaded : 0, twab_thumbLoaded ? twab_thumbDecodeMs / twab_thumbLoaded : 0,
+           twab_thumbSlowestMs, (unsigned long)twab_thumbFailed, (unsigned long)twab_thumbDropped,
+           (unsigned long)twab_thumbRunning, (unsigned long)(twab_thumbQueue().count + twab_thumbNetQueue().count), (unsigned long)twab_thumbPeakWait,
+           atomic_load(&twab_thumbCancelled), atomic_load(&twab_thumbBackups), atomic_load(&twab_thumbBackupWins));
+}
+
+static void twab_startThumbTask(NSURL *url, TWABThumbLoad *load);
+static void twab_startThumbDownload(NSURL *url, TWABThumbLoad *load);
+static void twab_cancelUnseenDownload(NSURL *url, TWABThumbLoad *load);
+
+static BOOL twab_shownThumbsPending(void);
+
+// Main thread. Takes the newest URL from `q` that something still shows.
+// With `holdAhead`, loads asked for ahead of time stay in line (not taken)
+// while a thumbnail on screen is still missing: the screen fills first.
+static TWABThumbLoad *twab_nextThumb(NSMutableArray<NSURL *> *q, NSURL **outURL, BOOL holdAhead) {
+    BOOL hold = NO, checked = NO;
+    for (NSInteger i = (NSInteger)q.count - 1; i >= 0; i--) {
+        NSURL *url = q[i];
+        TWABThumbLoad *load = twab_thumbLoads()[url];
+        if (!load || load.started) { [q removeObjectAtIndex:i]; continue; }
+        BOOL shown = load.owners.allObjects.count > 0;
+        if (!shown && !load.prefetched) {  // scrolled past before its turn
+            [q removeObjectAtIndex:i];
+            [twab_thumbLoads() removeObjectForKey:url];
+            twab_thumbDropped++;
+            continue;
+        }
+        if (!shown && holdAhead) {
+            if (!checked) { hold = twab_shownThumbsPending(); checked = YES; }
+            if (hold) continue;  // stays in line
+        }
+        [q removeObjectAtIndex:i];
+        *outURL = url;
+        return load;
+    }
+    return nil;
+}
+
+// Main thread. Starts waiting loads while slots are free, newest first:
+// disk reads in their lane, downloads in theirs.
+static void twab_pumpThumbs(void) {
+    NSURL *url;
+    TWABThumbLoad *load;
+    while (twab_thumbDiskRunning < TWAB_THUMB_DISK_SLOTS && (load = twab_nextThumb(twab_thumbQueue(), &url, NO)))
+        twab_startThumbTask(url, load);
+    while (twab_thumbRunning < twab_thumbNetLimit && (load = twab_nextThumb(twab_thumbNetQueue(), &url, YES)))
+        twab_startThumbDownload(url, load);
+}
+
+// Main thread. A download finished: timeouts shrink the slots (at most once
+// every 3 s, so one burst counts once), successes grow them back.
+// `secs`: how long the download took. A slow connection doesn't always time
+// out (idle limit 30 s), so slow successes count as congestion too: at a
+// verified ~0.5 Mbps, with no timeouts the limit grew to 48, backups started
+// (70, 7 of them useful) and a new section waited behind 47 downloads
+// (avg 27 s, slowest 74 s). Fast ones (under 2.5 s) grow the limit; slow
+// ones (4 s+, when a backup would start) cut it like a timeout.
+static void twab_thumbNetResult(BOOL ok, NSError *e, double secs) {
+    // One more slot per full round of successes (as many as the current
+    // limit), not per success: +1 each grew 24 back to 48 in 8 s and the
+    // next burst timed out again (2026-12-11 log: 48→24 three times).
+    static NSUInteger successes;
+    BOOL slow = ok && secs >= 4;
+    if (ok && !slow) {
+        if (secs >= 2.5) return;  // neither fast nor slow: hold
+        if (twab_thumbNetLimit < TWAB_THUMB_SLOTS && ++successes >= twab_thumbNetLimit) {
+            successes = 0;
+            twab_thumbNetLimit = MIN(TWAB_THUMB_SLOTS, twab_thumbSlowStart ? twab_thumbNetLimit * 2 : twab_thumbNetLimit + 1);
+            if (twab_thumbNetLimit == TWAB_THUMB_SLOTS) atomic_store(&twab_thumbNetStruggling, NO);
+        }
+        return;
+    }
+    if (!slow && e.code != NSURLErrorTimedOut) return;
+    twab_thumbSlowStart = NO;
+    static CFAbsoluteTime lastCut;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastCut < 3 || twab_thumbNetLimit <= TWAB_THUMB_MIN_SLOTS) return;
+    lastCut = now;
+    successes = 0;
+    twab_thumbNetLimit = MAX(TWAB_THUMB_MIN_SLOTS, twab_thumbNetLimit / 2);
+    atomic_store(&twab_thumbNetStruggling, YES);
+    // Ahead-of-time downloads already running give way to what's on screen.
+    for (NSURL *u in twab_thumbLoads().allKeys) twab_cancelUnseenDownload(u, twab_thumbLoads()[u]);
+    if (twab_thumbSlotCuts++ < 5)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Picker] downloads %{public}s; now %lu at once (no backup requests until they recover)",
+               slow ? [NSString stringWithFormat:@"slow (%.1f s)", secs].UTF8String : "timing out",
+               (unsigned long)twab_thumbNetLimit);
+}
+
+// Main thread. Called with the decoded image (nil on failure).
+static void twab_thumbFinished(NSURL *url, TWABThumbLoad *load, UIImage *img, NSInteger status, NSError *e) {
+    if (load.onNetwork) {
+        twab_thumbRunning--;
+        twab_thumbNetResult(img != nil, e, CFAbsoluteTimeGetCurrent() - load.netStartTime);
+    } else {
+        twab_thumbDiskRunning--;
+    }
+    load.onNetwork = NO;
+    load.started = NO;
+    load.lastTimedOut = e.code == NSURLErrorTimedOut;
+    if (img) {
+        double ms = (CFAbsoluteTimeGetCurrent() - load.startTime) * 1000;
+        twab_thumbTotalMs += ms;
+        twab_thumbSlowestMs = MAX(twab_thumbSlowestMs, ms);
+        if (twab_thumbLoads()[url] == load) [twab_thumbLoads() removeObjectForKey:url];
+        if (++twab_thumbLoaded % 100 == 0) twab_logThumbStats(@"so far");
+        for (void (^cb)(UIImage *) in load.callbacks) cb(img);
+    } else {
+        BOOL retryable = status < 400 || status == 429 || status >= 500;
+        static int retryLogs;
+        if (retryable && load.owners.count && load.attempt < 3 && retryLogs++ < 10)
+            os_log(OS_LOG_DEFAULT, "[TWAB-Picker] thumbnail retry %d%{public}s after %.1f s: HTTP %ld %{public}@ %{public}@",
+                   load.attempt + 1, load.attempt % 2 == 0 && e.code != NSURLErrorTimedOut ? " (next try: 2x)" : "",
+                   CFAbsoluteTimeGetCurrent() - load.startTime, (long)status,
+                   e.localizedDescription ?: @"", url.path);
+        if (retryable && !load.owners.count) {
+            // Scrolled away while it was downloading: not a failure; it loads
+            // again (without a "recently failed" pause) when it's back on screen.
+            if (twab_thumbLoads()[url] == load) [twab_thumbLoads() removeObjectForKey:url];
+            twab_thumbDropped++;
+            for (void (^cb)(UIImage *) in load.callbacks) cb(nil);
+        } else if (retryable && load.attempt < 3 && twab_thumbLoads()[url] == load) {
+            // Back in line (at the front, it's still on screen) after a pause.
+            load.attempt++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(load.attempt * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (twab_thumbLoads()[url] != load) return;
+                [twab_thumbQueue() addObject:url];
+                twab_pumpThumbs();
+            });
         } else {
-            static int fails;
-            if (fails++ < 10)
+            if (twab_thumbLoads()[url] == load) [twab_thumbLoads() removeObjectForKey:url];
+            twab_thumbFailedAt()[url] = [NSDate date];
+            if (twab_thumbFailed++ < 10)
                 os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] picker thumb failed: HTTP %ld %{public}@ %{public}@",
                        (long)status, e.localizedDescription ?: @"", url.path);
+            // Callbacks hear about the failure: a cell waiting for an animated
+            // emote falls back to its still instead of staying blank.
+            for (void (^cb)(UIImage *) in load.callbacks) cb(nil);
         }
-        done(img);
-    }] resume];
+    }
+    twab_pumpThumbs();
 }
 
-// Loads `url` once, however many cells ask meanwhile; `done` runs on main.
-static void twab_loadThumb(NSURL *url, void (^done)(UIImage *img)) {
-    static NSMutableDictionary<NSURL *, NSMutableArray *> *waiting;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ waiting = [NSMutableDictionary dictionary]; });
-    NSMutableArray *list = waiting[url];
-    if (list) { [list addObject:[done copy]]; return; }
-    waiting[url] = [NSMutableArray arrayWithObject:[done copy]];
-    twab_fetchThumb(url, 0, ^(UIImage *img) {
+static void twab_finishThumbData(NSURL *url, TWABThumbLoad *load, NSData *d, NSInteger status, NSError *e,
+                                 CFAbsoluteTime got, BOOL fromDisk) {
+    NSUInteger cost = 0;
+    // ImageIO first (handles animated GIF/WebP); UIImage as a fallback for
+    // anything ImageIO can't open.
+    UIImage *img = (d.length && !e && status < 400) ? (twab_decodeThumb(d, &cost) ?: [UIImage imageWithData:d]) : nil;
+    if (img) {
+        [twab_thumbCache() setObject:img forKey:url cost:cost];
+        if (!fromDisk && [d writeToFile:twab_thumbFile(url) atomically:YES]) twab_emoteImageCacheNoteWrite(YES, d.length);
+    } else if (fromDisk) {
+        [NSFileManager.defaultManager removeItemAtPath:twab_thumbFile(url) error:nil];  // unreadable copy
+    }
+    CFAbsoluteTime decoded = CFAbsoluteTimeGetCurrent();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (img) {
+            twab_thumbNetMs += (got - load.startTime) * 1000;
+            twab_thumbDecodeMs += (decoded - got) * 1000;
+            if (fromDisk) twab_thumbFromDisk++;
+        }
+        twab_thumbFinished(url, load, img, status, e);
+    });
+}
+
+extern NSURL *twab_emoteLocalFileURL(NSURL *url);  // Tweak.x
+
+// The chat's copy of the same emote (Tweak.x saves every emote shown in chat,
+// at 2x). The picker asks for 1x; map it to the chat's URL so an emote seen
+// in chat opens in the picker without the network.
+static NSURL *twab_chatURLForThumb(NSURL *url) {
+    NSString *s = url.absoluteString;
+    if ([url.host isEqualToString:@"cdn.7tv.app"] && [s hasSuffix:@"/1x.webp"])
+        return [NSURL URLWithString:[[s substringToIndex:s.length - 8] stringByAppendingString:@"/2x.webp"]];
+    if ([url.host isEqualToString:@"cdn.betterttv.net"] && [s hasSuffix:@"/1x"])
+        return [NSURL URLWithString:[[s substringToIndex:s.length - 3] stringByAppendingString:@"/2x.webp"]];
+    if ([url.host isEqualToString:@"cdn.frankerfacez.com"]) {
+        if ([s hasSuffix:@"/animated/1.gif"])
+            return [NSURL URLWithString:[[s substringToIndex:s.length - 15] stringByAppendingString:@"/animated/2.webp"]];
+        if ([s hasSuffix:@"/1"])
+            return [NSURL URLWithString:[[s substringToIndex:s.length - 2] stringByAppendingString:@"/2"]];
+    }
+    return nil;
+}
+
+// Main thread. Saved copy first, off the main thread; without one the load
+// moves to the download line.
+static void twab_startThumbTask(NSURL *url, TWABThumbLoad *load) {
+    load.started = YES;
+    load.onNetwork = NO;
+    load.startTime = CFAbsoluteTimeGetCurrent();
+    twab_thumbDiskRunning++;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *file = twab_thumbFile(url);
+        NSData *saved = [NSData dataWithContentsOfFile:file];
+        if (saved.length) {
+            NSDate *mod = [NSFileManager.defaultManager attributesOfItemAtPath:file error:nil].fileModificationDate;
+            if (-mod.timeIntervalSinceNow > 24 * 3600)  // mark used, at most daily
+                [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:file error:nil];
+            twab_finishThumbData(url, load, saved, 200, nil, CFAbsoluteTimeGetCurrent(), YES);
+            return;
+        }
+        NSURL *chatFile = twab_emoteLocalFileURL(twab_chatURLForThumb(url));
+        NSData *fromChat = chatFile ? [NSData dataWithContentsOfURL:chatFile] : nil;
+        if (fromChat.length) {
+            twab_finishThumbData(url, load, fromChat, 200, nil, CFAbsoluteTimeGetCurrent(), YES);
+            return;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            NSArray *callbacks = waiting[url];
-            [waiting removeObjectForKey:url];
-            if (img) for (void (^cb)(UIImage *) in callbacks) cb(img);
+            twab_thumbDiskRunning--;
+            load.started = NO;
+            // Shown: newest end (taken first). Ahead of time only: oldest end.
+            if (twab_thumbLoads()[url] == load) {
+                if (load.owners.allObjects.count) [twab_thumbNetQueue() addObject:url];
+                else [twab_thumbNetQueue() insertObject:url atIndex:0];
+            }
+            twab_pumpThumbs();
         });
+    });
+}
+
+// Main thread. Downloads a thumbnail not saved on the phone.
+static void twab_startThumbDownload(NSURL *url, TWABThumbLoad *load) {
+    load.started = YES;
+    load.onNetwork = YES;
+    load.netStartTime = CFAbsoluteTimeGetCurrent();
+    twab_thumbRunning++;
+    BOOL allowBackup = !atomic_load(&twab_thumbNetStruggling);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // Retries alternate to the chat's 2x file. The CDN caches each size
+        // separately, and a 1x nobody else asks for can crawl while the 2x
+        // chat uses is ready (issue #34: docLeave timed out in the picker but
+        // showed at once in the chat box).
+        NSURL *chat2x = twab_chatURLForThumb(url);
+        // Not after a timeout: the 2x file is 2-3x the bytes, so on a slow
+        // connection it timed out again and the emote never showed.
+        NSURL *fetch = (load.attempt % 2 == 1 && chat2x && !load.lastTimedOut) ? chat2x : url;
+        // The other size, on another connection, if the first hasn't arrived
+        // in 4 s; whichever lands first is used, the other is cancelled.
+        NSURL *backup = !allowBackup ? nil : [fetch isEqual:url] ? chat2x : url;
+        NSMutableDictionary *st = [NSMutableDictionary dictionary];  // @synchronized(st)
+        NSMutableArray<NSURLSessionDataTask *> *tasks = [NSMutableArray array];
+        load.cancelDownload = ^BOOL{
+            NSArray *running;
+            @synchronized (st) {
+                if (st[@"done"]) return NO;
+                st[@"done"] = @YES;
+                running = [tasks copy];
+            }
+            for (NSURLSessionDataTask *t in running) [t cancel];
+            return YES;
+        };
+        void (^completed)(NSData *, NSURLResponse *, NSError *, BOOL) = ^(NSData *d, NSURLResponse *r, NSError *e, BOOL isBackup) {
+            NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+            BOOL ok = !e && d.length && status >= 200 && status < 300;
+            NSArray *others;
+            @synchronized (st) {
+                if (st[@"done"]) return;
+                int fails = [st[@"fails"] intValue] + (ok ? 0 : 1);
+                st[@"fails"] = @(fails);
+                // A failure only counts once there's nothing else still coming.
+                if (!ok && st[@"backupStarted"] && fails < 2) return;
+                st[@"done"] = @YES;
+                others = [tasks copy];
+            }
+            for (NSURLSessionDataTask *t in others) [t cancel];
+            if (ok && isBackup) atomic_fetch_add(&twab_thumbBackupWins, 1);
+            CFAbsoluteTime got = CFAbsoluteTimeGetCurrent();
+            // Decode off the session's serial queue so one slow animated emote
+            // doesn't hold up every completion behind it.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                twab_finishThumbData(url, load, d, status, e, got, NO);
+            });
+        };
+        NSURLSessionDataTask *task = [twab_thumbSession() dataTaskWithURL:fetch
+                           completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { completed(d, r, e, NO); }];
+        task.priority = NSURLSessionTaskPriorityHigh;
+        @synchronized (st) { [tasks addObject:task]; }
+        [task resume];
+        if (backup) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @synchronized (st) { if (st[@"done"]) return; }
+                NSURLSessionDataTask *b = [twab_thumbSession() dataTaskWithURL:backup
+                                   completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { completed(d, r, e, YES); }];
+                b.priority = NSURLSessionTaskPriorityHigh;
+                @synchronized (st) {
+                    if (st[@"done"]) return;
+                    st[@"backupStarted"] = @YES;
+                    [tasks addObject:b];
+                }
+                atomic_fetch_add(&twab_thumbBackups, 1);
+                [b resume];
+            });
+        }
+    });
+}
+
+// Main thread. Loads `url` once for however many cells show it; `done` runs
+// on main, with nil if the load failed or was dropped. `owner` calls
+// twab_releaseThumb when it stops showing `url`.
+static void twab_requestThumb(NSURL *url, id owner, void (^done)(UIImage *img), BOOL ahead) {
+    if (twab_thumbRecentlyFailed(url)) return;
+    TWABThumbLoad *load = twab_thumbLoads()[url];
+    if (!load) {
+        load = [TWABThumbLoad new];
+        load.owners = [NSHashTable weakObjectsHashTable];
+        load.callbacks = [NSMutableArray array];
+        twab_thumbLoads()[url] = load;
+    }
+    if (ahead) load.prefetched = YES;
+    else [load.owners addObject:owner];
+    [load.callbacks addObject:[done copy]];
+    if (!load.started) {
+        // On screen: (re)join the line at the newest end. Just below the
+        // screen (prefetch): behind everything on screen, unless already waiting.
+        if (ahead) {
+            if (![twab_thumbQueue() containsObject:url]) [twab_thumbQueue() insertObject:url atIndex:0];
+        } else {
+            [twab_thumbQueue() removeObject:url];
+            [twab_thumbQueue() addObject:url];
+        }
+        twab_thumbPeakWait = MAX(twab_thumbPeakWait, twab_thumbQueue().count);
+        twab_pumpThumbs();
+    }
+}
+
+static void twab_loadThumbAhead(NSURL *url, id owner, void (^done)(UIImage *img), BOOL ahead) {
+    twab_requestThumb(url, owner, done, ahead);
+}
+
+static void twab_loadThumb(NSURL *url, id owner, void (^done)(UIImage *img)) {
+    twab_requestThumb(url, owner, done, NO);
+}
+
+// Main thread. While downloads are timing out, a download nothing shows any
+// more is stopped instead of finishing: on a slow connection a fast flick
+// started dozens that all kept going, using the bandwidth the emotes on
+// screen needed (simulated 2 Mbps, 2026-12-12). On a good connection they
+// finish as before (cheap, and saved for next time).
+static void twab_cancelUnseenDownload(NSURL *url, TWABThumbLoad *load) {
+    if (!load || !load.started || !load.onNetwork || load.owners.allObjects.count) return;
+    if (!atomic_load(&twab_thumbNetStruggling)) return;
+    BOOL (^cancel)(void) = load.cancelDownload;
+    if (!cancel || !cancel()) return;
+    load.cancelDownload = nil;
+    twab_thumbRunning--;
+    load.onNetwork = NO;
+    load.started = NO;
+    if (twab_thumbLoads()[url] == load) [twab_thumbLoads() removeObjectForKey:url];
+    atomic_fetch_add(&twab_thumbCancelled, 1);
+    twab_pumpThumbs();
+}
+
+// Main thread. `owner` no longer shows `url`. A waiting load nobody shows is
+// dropped when its turn comes; a running one finishes either way.
+static void twab_releaseThumb(NSURL *url, id owner) {
+    if (!url) return;
+    TWABThumbLoad *load = twab_thumbLoads()[url];
+    [load.owners removeObject:owner];
+    twab_cancelUnseenDownload(url, load);
+}
+
+// Picker closed: forget what's still waiting (running loads finish).
+static void twab_dropWaitingThumbs(void) {
+    // Nothing is ahead of a closed picker: without this, loads asked for
+    // ahead of time kept starting downloads after it closed (2026-12-12).
+    [twab_thumbLoads() enumerateKeysAndObjectsUsingBlock:^(NSURL *url, TWABThumbLoad *load, BOOL *stop) {
+        load.prefetched = NO;
+    }];
+    // While struggling, downloads still running stop too (nothing shows them).
+    if (atomic_load(&twab_thumbNetStruggling)) {
+        [twab_thumbLoads() enumerateKeysAndObjectsUsingBlock:^(NSURL *url, TWABThumbLoad *load, BOOL *stop) {
+            if (load.started && load.onNetwork) [load.owners removeAllObjects];
+        }];
+        for (NSURL *url in twab_thumbLoads().allKeys)
+            twab_cancelUnseenDownload(url, twab_thumbLoads()[url]);
+    }
+    for (NSMutableArray<NSURL *> *q in @[twab_thumbQueue(), twab_thumbNetQueue()]) {
+        for (NSURL *url in q) {
+            TWABThumbLoad *load = twab_thumbLoads()[url];
+            if (load && !load.started) { [twab_thumbLoads() removeObjectForKey:url]; twab_thumbDropped++; }
+        }
+        [q removeAllObjects];
+    }
+}
+
+static BOOL twab_pickerOpen;
+__attribute__((constructor)) static void twab_pickerStatusInit(void) {
+    twab_statusRegister(@"Picker", ^NSString *{
+        if (!twab_thumbLoaded && !twab_thumbFailed && !twab_thumbLoads().count) return @"not opened";
+        return [NSString stringWithFormat:@"%@, %lu stills shown%@, thumbnails %lu loaded (%lu from disk; avg %.0f ms: download %.0f, decode %.0f; slowest %.0f ms), %lu failed, %lu dropped, %lu downloading, %lu waiting (peak %lu), %lu stopped after scrolling past, %lu backup requests (%lu came first)",
+                twab_pickerOpen ? @"open" : @"closed",
+                (unsigned long)twab_thumbStillsShown,
+                twab_pickerStillsOnly ? @" (stills only)" : @"",
+                (unsigned long)twab_thumbLoaded, (unsigned long)twab_thumbFromDisk,
+                twab_thumbLoaded ? twab_thumbTotalMs / twab_thumbLoaded : 0,
+                twab_thumbLoaded ? twab_thumbNetMs / twab_thumbLoaded : 0, twab_thumbLoaded ? twab_thumbDecodeMs / twab_thumbLoaded : 0,
+                twab_thumbSlowestMs,
+                (unsigned long)twab_thumbFailed, (unsigned long)twab_thumbDropped,
+                (unsigned long)twab_thumbRunning, (unsigned long)(twab_thumbQueue().count + twab_thumbNetQueue().count), (unsigned long)twab_thumbPeakWait,
+                atomic_load(&twab_thumbCancelled), atomic_load(&twab_thumbBackups), atomic_load(&twab_thumbBackupWins)];
     });
 }
 
@@ -131,7 +657,7 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
         }
     } else {
         NSMutableArray<UIImage *> *frames = [NSMutableArray arrayWithCapacity:count];
-        NSTimeInterval duration = 0;
+        NSMutableArray<NSNumber *> *delays = [NSMutableArray arrayWithCapacity:count];  // hundredths
         for (size_t i = 0; i < count; i++) {
             CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, i, (__bridge CFDictionaryRef)opts);
             if (!cg) continue;
@@ -141,15 +667,41 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
 
             NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, i, NULL));
             NSDictionary *gif = props[(id)kCGImagePropertyGIFDictionary];
+            // Animated WebP (iOS 14+); the keys' string values, so older SDK
+            // targets still build.
+            NSDictionary *webp = props[@"{WebP}"];
             NSNumber *delay = gif[(id)kCGImagePropertyGIFUnclampedDelayTime] ?:
-                              gif[(id)kCGImagePropertyGIFDelayTime];
+                              gif[(id)kCGImagePropertyGIFDelayTime] ?:
+                              webp[@"UnclampedDelayTime"] ?: webp[@"DelayTime"];
             // Browsers treat tiny delays as 0.1s; match them so emotes run at
             // the speed people expect.
-            duration += delay.doubleValue >= 0.02 ? delay.doubleValue : 0.1;
+            double sec = delay.doubleValue >= 0.02 ? delay.doubleValue : 0.1;
+            [delays addObject:@(MAX(1, (NSInteger)lround(sec * 100)))];
         }
-        if (frames.count)
-            result = frames.count == 1 ? frames.firstObject
-                                       : [UIImage animatedImageWithImages:frames duration:duration];
+        if (frames.count == 1) {
+            result = frames.firstObject;
+        } else if (frames.count) {
+            // UIImage plays every frame for the same time, but emotes often
+            // hold one frame then rush through others. Repeat each frame by its
+            // delay, in steps of the delays' common divisor (widened to stay
+            // under 600 entries; they're references, not copies). From
+            // TwitchUnblock's emote decoder.
+            NSInteger total = 0, tick = 0;
+            for (NSNumber *n in delays) {
+                total += n.integerValue;
+                NSInteger a = tick, b = n.integerValue;
+                while (b) { NSInteger t = a % b; a = b; b = t; }
+                tick = a;
+            }
+            tick = MAX(1, tick);
+            while (total / tick > 600) tick *= 2;
+            NSMutableArray<UIImage *> *timeline = [NSMutableArray array];
+            for (NSUInteger i = 0; i < frames.count; i++) {
+                NSInteger reps = MAX(1, lround((double)delays[i].integerValue / tick));
+                for (NSInteger r = 0; r < reps; r++) [timeline addObject:frames[i]];
+            }
+            result = [UIImage animatedImageWithImages:timeline duration:total / 100.0];
+        }
     }
     CFRelease(src);
     return result;
@@ -161,7 +713,25 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) NSURL *imageURL;
+// The emote's still frame, when there is a lighter one to load first.
+@property (nonatomic, strong) NSURL *stillURL;
+@property (nonatomic) BOOL showingStill;
+- (void)startLoading;
+- (void)stopLoading;
 @end
+
+static __weak UICollectionView *twab_pickerGrid;
+
+// Main thread. A thumbnail on screen still has no image (and isn't one that
+// failed recently).
+static BOOL twab_shownThumbsPending(void) {
+    for (UICollectionViewCell *c in twab_pickerGrid.visibleCells) {
+        if (![c isKindOfClass:TWABEmoteCell.class]) continue;
+        TWABEmoteCell *cell = (TWABEmoteCell *)c;
+        if (cell.imageURL && !cell.imageView.image && !twab_thumbRecentlyFailed(cell.imageURL)) return YES;
+    }
+    return NO;
+}
 
 @implementation TWABEmoteCell
 
@@ -199,8 +769,12 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
 
 - (void)prepareForReuse {
     [super prepareForReuse];
+    twab_releaseThumb(self.imageURL, self);
+    twab_releaseThumb(self.stillURL, self);
     self.imageView.image = nil;
     self.imageURL = nil;
+    self.stillURL = nil;
+    self.showingStill = NO;
 }
 
 - (void)configureWithEmote:(NSDictionary *)emote {
@@ -208,19 +782,69 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
     self.accessibilityLabel = emote[@"word"];
     self.isAccessibilityElement = YES;
     NSURL *url = twab_pickerImageURL(emote);
+    // "Still Emotes in Picker" setting: show the lighter still instead of the
+    // animated file, permanently (no upgrade — that looked worse on slow
+    // connections than just waiting for the animated file, 2026-12-12).
+    NSURL *still = twab_pickerStillsOnly ? twab_pickerStillImageURL(emote) : nil;
+    if (self.imageURL && ![self.imageURL isEqual:url]) twab_releaseThumb(self.imageURL, self);
+    if (self.stillURL && ![self.stillURL isEqual:still]) twab_releaseThumb(self.stillURL, self);
     self.imageURL = url;
+    self.stillURL = still;
+    self.showingStill = NO;
+    // Only what's in memory now. Loading starts in willDisplayCell: the grid
+    // configures cells before they scroll on screen (cell prefetching), and
+    // starting here made rows below download as if they were on screen,
+    // ahead of the blank ones you were looking at (2026-12-12, 2 Mbps test).
+    UIImage *have = still ? [twab_thumbCache() objectForKey:still] : [twab_thumbCache() objectForKey:url];
+    self.showingStill = still && have;
+    self.imageView.image = have;
+}
+
+// Shows the thumbnail, loading it if needed. Also called when a cell comes
+// back on screen without being configured again.
+- (void)startLoading {
+    if (self.imageView.image) return;
+    NSURL *still = self.stillURL;
+    if (!still) { [self loadFull]; return; }
+    UIImage *cached = [twab_thumbCache() objectForKey:still];
+    if (cached) { self.imageView.image = cached; self.showingStill = YES; return; }
+    if (twab_thumbRecentlyFailed(still)) { [self loadFull]; return; }
+    [self loadStill];
+}
+
+- (void)loadFull {
+    NSURL *url = self.imageURL;
     if (!url) return;
-    UIImage *cached = [twab_thumbCache() objectForKey:url];
-    if (cached) {
-        self.imageView.image = cached;
-        return;
-    }
     __weak TWABEmoteCell *weakSelf = self;
-    twab_loadThumb(url, ^(UIImage *img) {
+    twab_loadThumb(url, self, ^(UIImage *img) {
         TWABEmoteCell *cell = weakSelf;
         // Cell may have been reused for another emote while loading.
-        if ([cell.imageURL isEqual:url]) cell.imageView.image = img;
+        if (img && [cell.imageURL isEqual:url]) { cell.imageView.image = img; cell.showingStill = NO; }
     });
+}
+
+- (void)loadStill {
+    NSURL *still = self.stillURL;
+    __weak TWABEmoteCell *weakSelf = self;
+    twab_loadThumb(still, self, ^(UIImage *img) {
+        TWABEmoteCell *cell = weakSelf;
+        if (![cell.stillURL isEqual:still]) return;
+        if (!img) {
+            // No still to be had: the animated file is all there is.
+            if (!cell.imageView.image && cell.window) [cell loadFull];
+            return;
+        }
+        if (cell.imageView.image) return;
+        cell.imageView.image = img;
+        cell.showingStill = YES;
+        twab_thumbStillsShown++;
+    });
+}
+
+// Scrolled off screen: stop loading what it no longer shows.
+- (void)stopLoading {
+    twab_releaseThumb(self.imageURL, self);
+    twab_releaseThumb(self.stillURL, self);
 }
 
 @end
@@ -254,6 +878,7 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
 // ─── Picker view controller ─────────────────────────────────────────────────
 
 @interface TWABEmotePickerVC : UIViewController <UICollectionViewDataSource,
+                                                 UICollectionViewDataSourcePrefetching,
                                                  UICollectionViewDelegate,
                                                  UISearchBarDelegate>
 @property (nonatomic, copy) void (^onPick)(NSString *word);
@@ -296,6 +921,8 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
     _collectionView.backgroundColor = UIColor.clearColor;
     _collectionView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     _collectionView.dataSource = self;
+    _collectionView.prefetchDataSource = self;
+    twab_pickerGrid = _collectionView;
     _collectionView.delegate = self;
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     [_collectionView registerClass:TWABEmoteCell.class forCellWithReuseIdentifier:@"emote"];
@@ -327,6 +954,8 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
         [_emptyLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
     ]];
 
+    twab_pickerOpen = YES;
+    twab_pickerStillsOnly = [tweakDefaults boolForKey:TWABKeyPickerStillEmotes];
     _all = twab_pickerEmotes();
     [self rebuildForQuery:nil];
 }
@@ -405,6 +1034,41 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
     return cell;
 }
 
+// Rows about to scroll into view start loading behind the ones on screen —
+// the still in stills-only mode, otherwise the animated file.
+- (NSURL *)thumbURLAt:(NSIndexPath *)ip {
+    if (ip.section >= (NSInteger)_sections.count || ip.item >= (NSInteger)_sections[ip.section].count) return nil;
+    NSDictionary *emote = _sections[ip.section][ip.item];
+    NSURL *still = twab_pickerStillsOnly ? twab_pickerStillImageURL(emote) : nil;
+    return still ?: twab_pickerImageURL(emote);
+}
+
+- (void)collectionView:(UICollectionView *)cv prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)paths {
+    for (NSIndexPath *ip in paths) {
+        NSURL *url = [self thumbURLAt:ip];
+        if (url && ![twab_thumbCache() objectForKey:url]) twab_loadThumbAhead(url, self, ^(UIImage *img) {}, YES);
+    }
+}
+
+- (void)collectionView:(UICollectionView *)cv cancelPrefetchingForItemsAtIndexPaths:(NSArray<NSIndexPath *> *)paths {
+    for (NSIndexPath *ip in paths) {
+        NSURL *url = [self thumbURLAt:ip];
+        TWABThumbLoad *load = url ? twab_thumbLoads()[url] : nil;
+        load.prefetched = NO;
+        twab_cancelUnseenDownload(url, load);
+    }
+}
+
+- (void)collectionView:(UICollectionView *)cv willDisplayCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if ([cell isKindOfClass:TWABEmoteCell.class]) [(TWABEmoteCell *)cell startLoading];
+}
+
+- (void)collectionView:(UICollectionView *)cv didEndDisplayingCell:(UICollectionViewCell *)cell
+    forItemAtIndexPath:(NSIndexPath *)indexPath {
+    if ([cell isKindOfClass:TWABEmoteCell.class]) [(TWABEmoteCell *)cell stopLoading];
+}
+
 - (UICollectionReusableView *)collectionView:(UICollectionView *)cv
            viewForSupplementaryElementOfKind:(NSString *)kind
                                  atIndexPath:(NSIndexPath *)indexPath {
@@ -435,6 +1099,9 @@ static UIImage *twab_decodeThumb(NSData *data, NSUInteger *cost) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
+    twab_pickerOpen = NO;
+    twab_logThumbStats(@"when the picker closed");
+    twab_dropWaitingThumbs();
     NSString *word = _pendingWord;
     _pendingWord = nil;
     if (word && self.onPick) self.onPick(word);
@@ -496,9 +1163,9 @@ static void twab_logTextInputs(UIView *chatInput) {
     NSMutableArray<UIView *> *all = [NSMutableArray array];
     twab_collectTextInputs(chatInput, all, 0);
     for (UIView *v in all) {
-        os_log(OS_LOG_DEFAULT, "[TWAB-Picker]   input %{public}@ %{public}@ usable=%d focused=%d text=\"%{public}@\"",
+        os_log(OS_LOG_DEFAULT, "[TWAB-Picker]   input %{public}@ %{public}@ usable=%d focused=%d text length %lu",
                NSStringFromClass(v.class), NSStringFromCGRect(v.frame),
-               twab_isUsableTextInput(v), v.isFirstResponder, twab_textOf(v));
+               twab_isUsableTextInput(v), v.isFirstResponder, (unsigned long)twab_textOf(v).length);
     }
 }
 
@@ -524,8 +1191,10 @@ static void twab_insertEmoteWord(UIView *chatInput, UIView<UITextInput> *target,
             characterIsMember:[before characterAtIndex:cursor - 1]];
     [input insertText:[NSString stringWithFormat:@"%@%@ ", needsLeadingSpace ? @" " : @"", word]];
     NSString *after = twab_textOf(input);
-    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] inserted \"%{public}@\" into %{public}@ (focused=%d): \"%{public}@\" -> \"%{public}@\"",
-           word, NSStringFromClass(input.class), input.isFirstResponder, before, after);
+    // Lengths only: the box holds what you're typing.
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] inserted \"%{public}@\" into %{public}@ (focused=%d): text length %lu -> %lu",
+           word, NSStringFromClass(input.class), input.isFirstResponder,
+           (unsigned long)before.length, (unsigned long)after.length);
     if ([after isEqualToString:before]) twab_logTextInputs(chatInput);
 }
 
@@ -551,6 +1220,7 @@ static UIViewController *twab_presenterForView(UIView *view) {
 static void twab_presentPicker(UIView *chatInput, UIView<UITextInput> *target) {
     UIViewController *presenter = twab_presenterForView(chatInput ?: target);
     if (!presenter) return;
+    twab_featureWorked(@"picker-opens");
     os_log(OS_LOG_DEFAULT, "[TWAB-Picker] opening picker; chat box = %{public}@",
            target ? NSStringFromClass(target.class) : @"(none)");
     if (!target && chatInput) twab_logTextInputs(chatInput);
@@ -596,6 +1266,7 @@ static NSString *twab_pickerChain = @"";
 static void twab_setPickerStatus(NSString *status, UIView *emoticon) {
     if ([status isEqualToString:twab_pickerStatus]) return;
     twab_pickerStatus = status;
+    if ([status hasPrefix:@"installed"]) twab_featureWorked(@"picker-button");
     NSMutableArray *chain = [NSMutableArray array];
     for (UIView *v = emoticon.superview; v && chain.count < 6; v = v.superview)
         [chain addObject:NSStringFromClass(v.class)];

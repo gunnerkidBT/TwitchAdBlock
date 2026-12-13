@@ -1,3 +1,5 @@
+#import "TWABCompat.h"
+#import "TWABLogTools.h"
 #import "JSONDig.h"
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -232,6 +234,7 @@ NSArray *twab_recoveryForChannel(NSString *login) {
         if (list) twab_recoveryChannels()[login] = @{ @"list": list, @"at": [NSDate date] };
         [twab_recoveryInFlight() removeObject:login];
     }
+    twab_featureWorked(@"recover-vods-index");
     os_log(OS_LOG_DEFAULT, "[TWAB-Recover] channel %{public}@: %lu past broadcasts in index", login,
            (unsigned long)list.count);
     return list;
@@ -364,6 +367,72 @@ static void twab_recoveryFillNative(NSMutableDictionary *node, NSDictionary *v, 
     if ([mute isKindOfClass:NSMutableDictionary.class] && mute[@"mutedSegmentConnection"])
         mute[@"mutedSegmentConnection"] = NSNull.null;
     if ([node[@"contentTags"] isKindOfClass:NSMutableArray.class]) node[@"contentTags"] = [NSMutableArray array];
+}
+
+static NSString *twab_lastVideoList;
+__attribute__((constructor)) static void twab_videoListStatusInit(void) {
+    twab_statusRegister(@"Video lists", ^NSString *{ @synchronized (NSNull.null) { return twab_lastVideoList ?: @"none opened"; } });
+}
+
+// Diagnostic: what a channel videos list asked for and got back.
+void twab_logVideoList(NSData *data, NSURLRequest *request) {
+    static int logs;
+    static NSUInteger total;
+    if (logs >= 200) return;
+    id body = request.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
+    id reply = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSArray *ops = [body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[]);
+    NSArray *replies = [reply isKindOfClass:NSArray.class] ? reply : (reply ? @[reply] : @[]);
+    for (NSUInteger i = 0; i < ops.count; i++) {
+        NSString *name = twab_digString(ops[i], @[@"operationName"]);
+        if (![name isEqual:@"ChannelProfileVideos"] && ![name isEqual:@"VideosListVideos"]) continue;
+        logs++;
+        id vars = twab_dig(ops[i], @[@"variables"]);
+        NSMutableString *got = [NSMutableString string];
+        id d = i < replies.count ? twab_dig(replies[i], @[@"data"]) : nil;
+        for (NSString *top in @[@"user", @"channel", @"game"]) {
+            id u = [d isKindOfClass:NSDictionary.class] ? d[top] : nil;
+            if (![u isKindOfClass:NSDictionary.class]) continue;
+            for (NSString *k in @[@"archives", @"uploads", @"highlights", @"listVideos", @"videos"]) {
+                id c = u[k];
+                if (![c isKindOfClass:NSDictionary.class]) continue;
+                id edges = c[@"edges"];
+                id more = twab_dig(c, @[@"pageInfo", @"hasNextPage"]);
+                [got appendFormat:@" %@=%lu%@", k, (unsigned long)([edges isKindOfClass:NSArray.class] ? [edges count] : 0),
+                    [more isKindOfClass:NSNumber.class] ? ([more boolValue] ? @" (more)" : @" (end)") : @""];
+            }
+        }
+        BOOL paged = [name isEqual:@"VideosListVideos"];
+        id cursor = twab_dig(vars, @[@"cursor"]);
+        if (paged && !cursor) total = 0;
+        NSString *oldest = nil;
+        for (NSString *top in @[@"user", @"channel", @"game"]) {
+            id edges = twab_dig(d, @[top, @"listVideos", @"edges"]);
+            if (![edges isKindOfClass:NSArray.class]) edges = twab_dig(d, @[top, @"videos", @"edges"]);
+            if (![edges isKindOfClass:NSArray.class] || ![edges count]) continue;
+            if (paged) total += [edges count];
+            oldest = twab_digString([edges lastObject], @[@"node", @"createdAt"]) ?: twab_digString([edges lastObject], @[@"node", @"publishedAt"]);
+        }
+        id errors = i < replies.count ? twab_dig(replies[i], @[@"errors"]) : nil;
+        NSMutableString *errText = [NSMutableString string];
+        if ([errors isKindOfClass:NSArray.class])
+            for (id e in errors) {
+                NSString *m = twab_digString(e, @[@"message"]);
+                id path = twab_dig(e, @[@"path"]);
+                [errText appendFormat:@" [error: %@%@]", m ?: @"?", [path isKindOfClass:NSArray.class] ? [@" at " stringByAppendingString:[path componentsJoinedByString:@"."]] : @""];
+            }
+        id typesV = twab_dig(vars, @[@"types"]);
+        NSString *types = [typesV isKindOfClass:NSArray.class] ? [typesV componentsJoinedByString:@","] : ([typesV description] ?: @"-");
+        os_log(OS_LOG_DEFAULT, "[TWAB-Videos] %{public}@ limit=%{public}@ types=%{public}@ sort=%{public}@ cursor=%{public}s ->%{public}@%{public}@%{public}@%{public}@",
+               name, twab_dig(vars, @[@"limit"]) ?: @"-", types,
+               twab_dig(vars, @[@"sort"]) ?: @"-", cursor ? "yes" : "no",
+               got.length ? got : @" nothing",
+               paged ? [NSString stringWithFormat:@" total=%lu", (unsigned long)total] : @"",
+               oldest ? [@" oldest=" stringByAppendingString:oldest] : @"", errText);
+        NSString *summary = [NSString stringWithFormat:@"last %@ ->%@%@%@", name, got.length ? got : @" nothing",
+                              paged ? [NSString stringWithFormat:@" total=%lu", (unsigned long)total] : @"", errText];
+        @synchronized (NSNull.null) { twab_lastVideoList = summary; }
+    }
 }
 
 void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)(NSData *out)) {

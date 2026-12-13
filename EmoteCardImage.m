@@ -13,6 +13,7 @@
 extern NSDictionary *twab_emoteEntry(NSString *fakeId);  // Emotes.x
 extern NSString *twab_emoteCardCurrentId(void);          // EmoteCard.m
 extern NSAttributedString *twab_emoteCardLabelText(NSAttributedString *text);
+extern NSArray<NSString *> *twab_emoteCardCurrentOverlays(void);  // EmoteCard.m
 
 static NSString *const kRawImage = @"TWABRawEmoteImage";
 static char kOverlayKey, kKeyKey;
@@ -256,6 +257,8 @@ static void twab_cardLayout(UIView *view, UIImageView *overlay) {
         if (!CGAffineTransformEqualToTransform(t.transform, shift)) t.transform = shift;
         [twab_shifted() addObject:t];
     }
+    // Combined emotes' zero-width ones: centred on the emote, at its height.
+    for (UIView *z in overlay.subviews) if (!CGRectEqualToRect(z.frame, overlay.bounds)) z.frame = overlay.bounds;
     if (overlay.superview != view) [view addSubview:overlay];
     if (extra > 0) view.clipsToBounds = NO;
     for (UIView *s in view.subviews) if (s != overlay && s.alpha != 0) s.alpha = 0;
@@ -277,8 +280,10 @@ void twab_emoteCardImageUpdate(UIView *view) {
         twab_emoteCardImageReset(view);
         return;
     }
+    NSArray<NSString *> *zw = twab_emoteCardCurrentOverlays();
+    NSString *key = zw.count ? [@[eid] arrayByAddingObjectsFromArray:zw].description : eid;
     UIImageView *overlay = objc_getAssociatedObject(view, &kOverlayKey);
-    if (overlay && [objc_getAssociatedObject(view, &kKeyKey) isEqual:eid]) {
+    if (overlay && [objc_getAssociatedObject(view, &kKeyKey) isEqual:key]) {
         if (overlay.image) twab_cardLayout(view, overlay);
         return;
     }
@@ -287,7 +292,26 @@ void twab_emoteCardImageUpdate(UIView *view) {
     overlay.contentMode = UIViewContentModeScaleAspectFit;
     overlay.userInteractionEnabled = NO;
     objc_setAssociatedObject(view, &kOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kKeyKey, eid, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(view, &kKeyKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    __weak UIImageView *weakTop = overlay;
+    __weak UIView *weakHost = view;
+    for (NSString *z in zw) {
+        NSDictionary *ze = twab_emoteEntry(z);
+        if (!ze) continue;
+        UIImageView *zv = [UIImageView new];
+        zv.contentMode = UIViewContentModeScaleAspectFit;
+        zv.userInteractionEnabled = NO;
+        [overlay addSubview:zv];
+        __weak UIImageView *weakZ = zv;
+        twab_cardImage(z, ze, ^(UIImage *img) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIImageView *o = weakTop, *zz = weakZ;
+                if (!img || !o || !zz) return;
+                zz.image = img;
+                if (o.image && weakHost) twab_cardLayout(weakHost, o);
+            });
+        });
+    }
     UIImage *ready = [twab_cardImages() objectForKey:eid];
     if (ready) {
         overlay.image = ready;
@@ -339,7 +363,9 @@ void twab_emoteCardImageRefreshSoon(void) {
             UIView *was = twab_cardImageView;
             NSString *eid = twab_emoteCardCurrentId();
             // Drawn already (or drawn and closed since): nothing to look for.
-            if (was && eid && [objc_getAssociatedObject(was, &kKeyKey) isEqual:eid]) {
+            NSArray *zwNow = twab_emoteCardCurrentOverlays();
+            NSString *keyNow = zwNow.count && eid ? [@[eid] arrayByAddingObjectsFromArray:zwNow].description : eid;
+            if (was && eid && [objc_getAssociatedObject(was, &kKeyKey) isEqual:keyNow]) {
                 twab_emoteCardImageUpdate(was);
                 return;
             }

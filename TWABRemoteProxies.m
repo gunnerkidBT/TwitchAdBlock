@@ -124,7 +124,7 @@ NSDate *twab_remoteProxiesUpdated(void) {
     return [d isKindOfClass:NSDate.class] ? d : nil;
 }
 
-static void twab_fetchList(void) {
+static void twab_fetchListFresh(BOOL fresh) {
     if (![tweakDefaults boolForKey:TWABKeyAdBlockEnabled] ||
         ![tweakDefaults boolForKey:TWABKeyAdBlockProxyEnabled]) return;
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -132,7 +132,11 @@ static void twab_fetchList(void) {
     cfg.timeoutIntervalForResource = 20;
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
-    [[session dataTaskWithURL:[NSURL URLWithString:kListURL]
+    // raw.githubusercontent.com caches files for ~5 minutes; a new query string
+    // gets the copy that was just pushed.
+    NSString *url = fresh ? [NSString stringWithFormat:@"%@?t=%.0f", kListURL, NSDate.date.timeIntervalSince1970]
+                          : kListURL;
+    [[session dataTaskWithURL:[NSURL URLWithString:url]
             completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSInteger status = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
         if (err || status != 200) {
@@ -165,6 +169,21 @@ static void twab_fetchList(void) {
         }
     }] resume];
     [session finishTasksAndInvalidate];
+}
+
+static void twab_fetchList(void) { twab_fetchListFresh(NO); }
+
+void twab_remoteProxiesLoginRejected(void) {
+    static CFAbsoluteTime last;
+    static int logged;
+    @synchronized (kUpdatedKey) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (last && now - last < 120) return;
+        last = now;
+    }
+    if (logged++ < 5)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Remote] a proxy refused its login; fetching the server list now");
+    twab_fetchListFresh(YES);
 }
 
 void twab_remoteProxiesStart(void) {

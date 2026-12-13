@@ -123,11 +123,11 @@ static BOOL twab_restyleBorrowedCell(UITableViewCell *cell, UIImage *image, NSSt
   if (twab_isOurRow((id)self, tableView, indexPath)) return indexPath;
   return %orig;
 }
-- (NSInteger)tableView:(UITableView *)tableView indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath {
+- (NSInteger)tableView:(UITableView *)tableView indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath { // twab-compat: optional (Twitch doesn't implement it, so UIKit's default applies to our row)
   if (twab_isOurRow((id)self, tableView, indexPath)) return 0;
   return %orig;
 }
-- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath { // twab-compat: optional (Twitch doesn't implement it, so UIKit's default applies to our row)
   if (twab_isOurRow((id)self, tableView, indexPath)) return NO;
   return %orig;
 }
@@ -150,27 +150,27 @@ static BOOL twab_restyleBorrowedCell(UITableViewCell *cell, UIImage *image, NSSt
   if (twab_isOurRow((id)self, tableView, indexPath)) return NO;
   return %orig;
 }
-- (void)tableView:(UITableView *)tableView accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath {
+- (void)tableView:(UITableView *)tableView accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath { // twab-compat: optional (Twitch doesn't implement it, so UIKit's default applies to our row)
   if (twab_isOurRow((id)self, tableView, indexPath)) return;
   %orig;
 }
-- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath { // twab-compat: optional (Twitch doesn't implement it, so UIKit's default applies to our row)
   if (twab_isOurRow((id)self, tableView, indexPath)) return NO;
   return %orig;
 }
-- (BOOL)tableView:(UITableView *)tableView canFocusRowAtIndexPath:(NSIndexPath *)indexPath {
+- (BOOL)tableView:(UITableView *)tableView canFocusRowAtIndexPath:(NSIndexPath *)indexPath { // twab-compat: optional (Twitch doesn't implement it, so UIKit's default applies to our row)
   if (twab_isOurRow((id)self, tableView, indexPath)) return YES;
   return %orig;
 }
 // UITableViewDataSourcePrefetching: scrolling hands over batches of upcoming
 // rows, ours included.
-- (void)tableView:(UITableView *)tableView prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+- (void)tableView:(UITableView *)tableView prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {  // twab-compat: optional
   NSIndexSet *keep = [indexPaths indexesOfObjectsPassingTest:^BOOL(NSIndexPath *ip, NSUInteger i, BOOL *stop) {
     return !twab_isOurRow((id)self, tableView, ip);
   }];
   if (keep.count) %orig(tableView, [indexPaths objectsAtIndexes:keep]);
 }
-- (void)tableView:(UITableView *)tableView cancelPrefetchingForRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+- (void)tableView:(UITableView *)tableView cancelPrefetchingForRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {  // twab-compat: optional
   NSIndexSet *keep = [indexPaths indexesOfObjectsPassingTest:^BOOL(NSIndexPath *ip, NSUInteger i, BOOL *stop) {
     return !twab_isOurRow((id)self, tableView, ip);
   }];

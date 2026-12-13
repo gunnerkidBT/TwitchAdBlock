@@ -61,8 +61,8 @@ NSNumber *twab_proxyPingVerdict(NSURL *proxyURL) {
               isLuminous = body && [body containsString:@"\"online\""];
           }
           os_log(OS_LOG_DEFAULT,
-              "[TWAB-Proxy] ping %{public}@ status=%ld err=%{public}@ luminous=%d in %.2fs",
-              cacheKey, (long)statusCode, error.localizedDescription ?: @"(none)", isLuminous,
+              "[TWAB-Proxy] ping proxy status=%ld err=%{public}@ luminous=%d in %.2fs",
+              (long)statusCode, error.localizedDescription ?: @"(none)", isLuminous,
               -[start timeIntervalSinceNow]);
           dispatch_semaphore_wait(twab_pingLock, DISPATCH_TIME_FOREVER);
           twab_pingCache[cacheKey] = @(isLuminous);
@@ -74,11 +74,8 @@ NSNumber *twab_proxyPingVerdict(NSURL *proxyURL) {
 
 @implementation NSURL (TwitchAdBlock)
 - (NSURL *)twab_URLWithProxyURL:(NSURL *)proxyURL {
-  // Keep log args short — usher URLs carry massive query strings that
-  // overflow os_log's message buffer and cause adjacent log lines to be
-  // dropped (we lost ping diagnostics this way in earlier builds).
-  os_log(OS_LOG_DEFAULT, "[TWAB-Proxy] enter host=%{public}@ proxyHost=%{public}@:%{public}@",
-         self.host ?: @"?", proxyURL.host ?: @"?", proxyURL.port ?: @0);
+  // No per-call log: [TWAB-URL] "routed via proxy" and [TWAB-Pool] already say
+  // which request went where (this ran 3x per master playlist).
   NSArray *comps = self.path.pathComponents;
   if (!comps.count || comps.count < 2) {
     os_log(OS_LOG_DEFAULT, "[TWAB-Proxy] early-return: path<2 components path=%{public}@",

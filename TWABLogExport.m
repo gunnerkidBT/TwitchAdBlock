@@ -3,6 +3,7 @@
 #import <objc/message.h>
 #import <sys/sysctl.h>
 #import "SettingsKeys.h"
+#import "TWABLogTools.h"
 
 // ─── Send Logs ───────────────────────────────────────────────────────────────
 // One button in settings: read this launch's [TWAB…] lines back from the
@@ -74,9 +75,16 @@ static NSString *twab_redact(NSString *line) {
         NSArray *raw = @[
             @[@"([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@", @"$1***@"],
             @[@"[^\\s:/@|,\"']+:[^\\s:/@|,\"']+@([A-Za-z0-9.-]+:\\d+)", @"***@$1"],
-            @[@"(?i)\\b(token|sig|signature|auth|oauth|password|passwd|secret|key|client-integrity)=[^&\\s\"]+", @"$1=***"],
-            @[@"(?i)\\bOAuth [A-Za-z0-9]+", @"OAuth ***"],
+            @[@"(?i)\\b(token|sig|signature|auth|oauth|password|passwd|secret|key|client-integrity|device_id|device-id|play_session_id|session_id)=[^&\\s\"]+", @"$1=***"],
+            @[@"(?i)\\b(OAuth|Bearer) [A-Za-z0-9._-]+", @"$1 ***"],
+            @[@"(?i)\\b(Authorization|Client-Integrity|X-Device-Id)\"?\\s*[:=]\\s*\"?[^\\s\",}]+", @"$1: ***"],
             @[@"msg=\"[^\"]*\"", @"msg=\"…\""],
+            // Chat lines and the people in them (IRC tags), as a backstop.
+            @[@"(PRIVMSG #[^ ]+ :).*", @"$1…"],
+            @[@"(?i)\\b(login|display-name|user-id|user-login|target-user-id|target-msg-id)=[^; \\s]+", @"$1=***"],
+            // Email addresses and IPv4 addresses (your own proxy, our server list).
+            @[@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", @"***@***"],
+            @[@"\\b(?!127\\.0\\.0\\.1\\b)(?:\\d{1,3}\\.){3}\\d{1,3}\\b", @"x.x.x.x"],
         ];
         NSMutableArray *built = [NSMutableArray array];
         for (NSArray *r in raw) {
@@ -131,7 +139,12 @@ static NSArray<NSString *> *twab_collectLogLines(NSUInteger maxLines, NSDate *si
         if (![msg containsString:@"[TWAB"]) continue;
         NSDate *date = [entry respondsToSelector:@selector(date)] ? [entry date] : nil;
         if (since && date && [date compare:since] == NSOrderedAscending) continue;
-        [lines addObject:[NSString stringWithFormat:@"%@ %@", date ? [fmt stringFromDate:date] : @"--", twab_redact(msg)]];
+        NSString *line = [NSString stringWithFormat:@"%@ %@", date ? [fmt stringFromDate:date] : @"--", twab_redact(msg)];
+        // The system log sometimes hands back the same entries twice, alone
+        // or as a block (the four status lines). Lines carry millisecond
+        // times, so a repeat among the last few is the same entry.
+        if ([(lines.count > 16 ? [lines subarrayWithRange:NSMakeRange(lines.count - 16, 16)] : lines) containsObject:line]) continue;
+        [lines addObject:line];
         if (lines.count > maxLines * 2) [lines removeObjectsInRange:NSMakeRange(0, lines.count - maxLines)];
     }
     if (lines.count > maxLines) [lines removeObjectsInRange:NSMakeRange(0, lines.count - maxLines)];
@@ -188,7 +201,10 @@ static void twab_saveLogForLater(void) {
         NSArray *lines = twab_collectLogLines(3000, lastRead, NULL);
         if (lines) lastRead = now;
         if (lines.count) {
-            [kept addObjectsFromArray:lines];
+            // Saves can overlap by a few entries at the boundary.
+            NSArray *tail = kept.count > 64 ? [kept subarrayWithRange:NSMakeRange(kept.count - 64, 64)] : [kept copy];
+            for (NSString *line in lines)
+                if (![tail containsObject:line]) [kept addObject:line];
             if (kept.count > 3000) [kept removeObjectsInRange:NSMakeRange(0, kept.count - 3000)];
             NSString *body = [NSString stringWithFormat:@"launch %@\nsaved %@\n%@\n", twab_launchId, now,
                               [kept componentsJoinedByString:@"\n"]];
@@ -216,12 +232,15 @@ __attribute__((constructor)) static void twab_logExportInit(void) {
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC), 120 * NSEC_PER_SEC, 30 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(timer, ^{
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) twab_saveLogForLater();
+            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+            twab_logStatusChanges();
+            twab_saveLogForLater();
         });
     });
     dispatch_resume(timer);
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil
                                                      queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        twab_logStatusChanges();
         twab_saveLogForLater();
     }];
 }
@@ -259,6 +278,16 @@ NSURL *twab_writeLogReport(NSArray<NSString *> *settingKeys, NSString *screen, N
         if ([v isKindOfClass:NSNumber.class]) [on addObject:[NSString stringWithFormat:@"%@=%@", key, v]];
     }
     [out appendFormat:@"Settings %@\n", [on componentsJoinedByString:@" "]];
+    // Counts only, never addresses.
+    [out appendFormat:@"Proxies: %@ list, %lu servers; Low Power Mode %@; language %@\n",
+        [tweakDefaults boolForKey:TWABKeyAdBlockCustomProxyEnabled] ? @"custom" : @"built-in",
+        (unsigned long)twab_effectiveProxyAddresses().count,
+        NSProcessInfo.processInfo.lowPowerModeEnabled ? @"on" : @"off",
+        NSLocale.preferredLanguages.firstObject ?: @"?"];
+    __block NSArray<NSString *> *status;
+    if (NSThread.isMainThread) status = twab_statusLines();
+    else dispatch_sync(dispatch_get_main_queue(), ^{ status = twab_statusLines(); });
+    if (status.count) [out appendFormat:@"Status now:\n  %@\n", [status componentsJoinedByString:@"\n  "]];
     [out appendFormat:@"%lu log lines since this launch (system log entries checked: %lu)\n",
         (unsigned long)lines.count, (unsigned long)twab_lastStoreTotal];
     NSArray *mine = lines.count ? nil : twab_savedLog(YES);

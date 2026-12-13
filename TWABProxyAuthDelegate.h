@@ -11,4 +11,6 @@ NSURLSessionDataTask *twab_playerTaskForProxiedTask(NSURLSessionDataTask *task);
 @property (nonatomic, copy) NSString *proxyPass;
 // The proxy this session goes through; task results are reported to the pool.
 @property (nonatomic, copy) NSString *proxyAddress;
+// Set when the proxy refused proxyUser/proxyPass (asked for the login again).
+@property (atomic) BOOL loginRejected;
 @end

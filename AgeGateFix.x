@@ -52,7 +52,7 @@ static BOOL twab_ageFixOn(void) {
 // Swift callers may skip objc_msgSend, in which case this never runs; it logs
 // the first few times it lifts the block so a gated device's log shows it.
 %hook _TtC6Twitch13URLController
-- (BOOL)blockNavigationForAgeAssurance {
+- (BOOL)blockNavigationForAgeAssurance { // twab-compat: optional (Swift-only on 32.x; the presenting hook above still logs the gate)
     BOOL blocked = %orig;
     if (!blocked || !twab_ageFixOn()) return blocked;
     static int logs;

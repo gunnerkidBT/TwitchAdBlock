@@ -1,3 +1,4 @@
+#import "TWABCacheTrim.h"
 #import "TWABSettingsVC.h"
 #import <objc/runtime.h>
 #import "Config.h"
@@ -317,7 +318,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case TWABPageAdBlock:
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
-            return @[@{@"s": @2, @"rows": @[@1, @3, @5], @"title": LOC(@"settings.section.emotes", @"Emotes")},
+            return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6], @"title": LOC(@"settings.section.emotes", @"Emotes")},
                      @{@"s": @2, @"rows": @[@4, @2], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")}];
         case TWABPagePlayback:
@@ -571,10 +572,25 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                      identifier:@"KeepDeletedSwitch"];
             if (indexPath.row == 3) return [self emoteSizeCell];
             if (indexPath.row == 4) return [self textSizeCell];
+            if (indexPath.row == 5)
+                return [self switchCellWithTitle:LOC(@"settings.pickerstills.title",
+                                                     @"Still Emotes in Picker")
+                                        subtitle:LOC(@"settings.pickerstills.desc",
+                                                     @"Show animated 7TV emotes in the emote picker as a still picture. The picker fills in faster and uses much less data on a slow connection.")
+                                             on:[tweakDefaults boolForKey:TWABKeyPickerStillEmotes]
+                                         action:@selector(pickerStillEmotesSwitchChanged:)
+                                     identifier:@"PickerStillEmotesSwitch"];
+        {
+            NSString *desc = LOC(@"settings.emotes.reload.desc", @"Clear saved emotes and their images and download them again. Use it if emotes look wrong or are missing.");
+            unsigned long long bytes = twab_emoteImageCacheBytes();
+            if (bytes)
+                desc = [desc stringByAppendingFormat:@" %@",
+                        [NSString stringWithFormat:LOC(@"settings.emotes.reload.size", @"Saved emote images: %@."),
+                         [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile]]];
             return [self iconActionCellWithTitle:LOC(@"settings.emotes.reload", @"Reload Emotes")
-                                    subtitle:LOC(@"settings.emotes.reload.desc",
-                                                 @"Clear the cache and re-fetch all emote sets.")
+                                    subtitle:desc
                                       symbol:@"arrow.clockwise"];
+        }
         case 3:
             if (indexPath.row == 0) return [self launchScreenDropdownCell];
             if (indexPath.row == 3 || indexPath.row == 4) return [self qualityMenuCellForCellular:indexPath.row == 4];
@@ -618,7 +634,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
             if (indexPath.row == 2)
                 return [self iconActionCellWithTitle:LOC(@"settings.tools.logs", @"Send Logs")
                                             subtitle:LOC(@"settings.tools.logs.desc",
-                                                         @"Share what TwitchMods logged since you opened the app, to attach to a bug report.")
+                                                         @"Share what TwitchMods logged since you opened the app, to attach to a bug report. Private details are left out; it does list the channels you watched.")
                                               symbol:@"ladybug"];
             return [self iconActionCellWithTitle:LOC(@"settings.tools.import", @"Import Settings")
                                     subtitle:LOC(@"settings.tools.import.desc",
@@ -1681,9 +1697,9 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 // Chat rows: auto-claim, 3rd-party emotes, keep deleted messages, emote
-// size, text size, reload emotes (always last).
+// size, text size, still emotes in the picker, reload emotes (always last).
 - (NSInteger)chatRowCount {
-    return 6;
+    return 7;
 }
 
 // Declutter rows, grouped by where each item shows up. Names map to cells in
@@ -1749,6 +1765,10 @@ static BOOL twab_hasDeferredMenus(void) {
 
 - (void)keepDeletedSwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyKeepDeletedMessages];
+}
+
+- (void)pickerStillEmotesSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyPickerStillEmotes];
 }
 
 - (void)streamRewindSwitchChanged:(UISwitch *)sw {
@@ -2028,7 +2048,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages,
+              TWABKeyKeepDeletedMessages, TWABKeyPickerStillEmotes,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,
@@ -2054,11 +2074,12 @@ static NSArray<NSString *> *twab_exportKeys(void) {
 
 - (void)reloadEmotesTapped:(UIView *)anchor {
     twab_reloadEmotes();
+    twab_clearEmoteImageCaches();
     UIAlertController *a = [UIAlertController
         alertControllerWithTitle:LOC(@"settings.emotes.reload", @"Reload Emotes")
                          message:LOC(@"settings.emotes.reload.done",
-                                     @"Emote cache cleared. Global sets are re-fetching; "
-                                     @"channel emotes reload as new chat messages arrive.")
+                                     @"Saved emotes and images cleared. Global emotes are downloading again; "
+                                     @"channel emotes come back as new chat messages arrive.")
                   preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:LOC(@"settings.ok", @"OK")
                                           style:UIAlertActionStyleDefault handler:nil]];
