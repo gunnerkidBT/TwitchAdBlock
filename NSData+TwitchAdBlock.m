@@ -358,7 +358,44 @@ static NSString *twab_responseOperationName(NSDictionary *op, NSURLRequest *requ
     return [name isKindOfClass:NSString.class] ? name : nil;
 }
 
+// Live feed previews get their stream tokens inside the feed query
+// (MwebVerticalFeedItemsQuery), not from a token request, so they kept
+// platform "ios" and got ads through a proxy full streams didn't (2026-12-13).
+// Replace any platform value under the variables, the same as full streams.
+static void twab_spoofPlatformVars(id node, NSString *spoof, NSString *path, NSMutableArray *changed, int depth) {
+    if (depth > 5 || changed.count > 8) return;
+    if (![node isKindOfClass:NSMutableDictionary.class]) return;
+    NSMutableDictionary *d = node;
+    for (NSString *k in d.allKeys) {
+        id v = d[k];
+        NSString *here = path.length ? [NSString stringWithFormat:@"%@.%@", path, k] : k;
+        if ([v isKindOfClass:NSString.class] && [k.lowercaseString isEqualToString:@"platform"]) {
+            [changed addObject:[NSString stringWithFormat:@"%@ (was %@)", here, [v length] <= 12 ? v : @"long"]];
+            d[k] = spoof;
+        } else if ([v isKindOfClass:NSMutableDictionary.class]) {
+            twab_spoofPlatformVars(v, spoof, here, changed, depth + 1);
+        }
+    }
+}
+
+static void twab_applyFeedTokenSpoof(NSMutableDictionary *op) {
+    NSString *opName = op[@"operationName"];
+    if (![opName isKindOfClass:NSString.class] || !([opName containsString:@"FeedItems"] || [opName containsString:@"FeedPreload"])) return;
+    NSMutableDictionary *vars = op[@"variables"];
+    NSMutableArray *changed = [NSMutableArray array];
+    if ([vars isKindOfClass:NSMutableDictionary.class])
+        twab_spoofPlatformVars(vars, [NSUUID UUID].UUIDString, @"", changed, 0);
+    static int logged;
+    if (logged++ < 10) {
+        NSArray *keys = [vars isKindOfClass:NSDictionary.class] ? [vars.allKeys sortedArrayUsingSelector:@selector(compare:)] : @[];
+        os_log(OS_LOG_DEFAULT, "[TWAB-Token] %{public}@: %{public}@ (variables: %{public}@)", opName,
+               changed.count ? [@"spoofed " stringByAppendingString:[changed componentsJoinedByString:@", "]] : @"no platform variable",
+               [keys componentsJoinedByString:@","]);
+    }
+}
+
 static void twab_applyPlatformSpoof(NSMutableDictionary *op) {
+    twab_applyFeedTokenSpoof(op);
     NSString *opName = op[@"operationName"];
     NSString *query  = op[@"query"];
     NSString *spoof  = [NSUUID UUID].UUIDString;
@@ -377,17 +414,20 @@ static void twab_applyPlatformSpoof(NSMutableDictionary *op) {
 
     if (isStream || isVod) {
         NSMutableDictionary *vars = op[@"variables"];
-        if (!vars) return;
+        if (![vars isKindOfClass:NSMutableDictionary.class]) return;
         // 29.x: playerType at top level of variables
         if (vars[@"playerType"])
             vars[@"playerType"] = spoof;
-        // 31.x PrefetchPlaybackAccessToken: platform at top level too
-        if (vars[@"platform"])
-            vars[@"platform"] = spoof;
-        // pre-29.x: platform nested under params
-        NSMutableDictionary *params = vars[@"params"];
-        if ([params isKindOfClass:NSMutableDictionary.class] && params[@"platform"])
-            params[@"platform"] = spoof;
+        // Platform wherever it sits: top level (31.x PrefetchPlaybackAccessToken),
+        // under params (pre-29.x) or deeper. A full stream's token still said
+        // platform=ios via PrefetchPlaybackAccessToken (2026-12-13).
+        NSMutableArray *changed = [NSMutableArray array];
+        twab_spoofPlatformVars(vars, spoof, @"", changed, 0);
+        static int logged;
+        if (logged++ < 10)
+            os_log(OS_LOG_DEFAULT, "[TWAB-Token] %{public}@: %{public}@ (variables: %{public}@)", opName ?: @"?",
+                   changed.count ? [@"spoofed " stringByAppendingString:[changed componentsJoinedByString:@", "]] : @"no platform variable",
+                   [[vars.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
     } else if (isClip) {
         NSMutableDictionary *tokenParams = twab_dig(op, @[@"variables", @"tokenParams"]);
         if ([tokenParams isKindOfClass:NSMutableDictionary.class] && tokenParams[@"platform"])
@@ -614,11 +654,46 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
                 if (![msg.lowercaseString containsString:@"integrity"]) continue;
                 NSDictionary *rq = i < reqOps.count && [reqOps[i] isKindOfClass:NSDictionary.class] ? reqOps[i] : nil;
                 NSString *name = [rq[@"operationName"] isKindOfClass:NSString.class] ? rq[@"operationName"] : @"?";
+                // When there's no name, whatever else says which request it
+                // was: the persisted query id, the first field the query
+                // asks for, the field Twitch failed on (error path) and the
+                // fields it did answer. Never variables.
+                NSMutableArray *what = [NSMutableArray array];
+                if (!rq) [what addObject:request.HTTPBody.length ? @"body not JSON"
+                                       : request.HTTPBodyStream ? @"body streamed" : @"no body"];
+                id pq = [rq[@"extensions"] isKindOfClass:NSDictionary.class] ? rq[@"extensions"][@"persistedQuery"] : nil;
+                id hash = [pq isKindOfClass:NSDictionary.class] ? pq[@"sha256Hash"] : nil;
+                if ([hash isKindOfClass:NSString.class] && [hash length] >= 16)
+                    [what addObject:[@"hash " stringByAppendingString:[hash substringToIndex:16]]];
+                NSString *q = [rq[@"query"] isKindOfClass:NSString.class] ? rq[@"query"] : nil;
+                if (q.length) {
+                    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+                        @"^\\s*(query|mutation|subscription)?\\s*(\\w+)?[^{]*\\{\\s*(\\w+)" options:0 error:nil];
+                    NSTextCheckingResult *m = [re firstMatchInString:q options:0 range:NSMakeRange(0, q.length)];
+                    if (m) {
+                        NSRange k = [m rangeAtIndex:1], n = [m rangeAtIndex:2], f = [m rangeAtIndex:3];
+                        if (n.location != NSNotFound && [name isEqualToString:@"?"]) name = [q substringWithRange:n];
+                        [what addObject:[NSString stringWithFormat:@"%@ %@",
+                            k.location != NSNotFound ? [q substringWithRange:k] : @"query", [q substringWithRange:f]]];
+                    }
+                }
+                id path = [e[@"path"] isKindOfClass:NSArray.class] ? e[@"path"] : nil;
+                if ([path count]) {
+                    NSMutableArray *parts = [NSMutableArray array];
+                    for (id p in path) [parts addObject:[p isKindOfClass:NSString.class] ? p : @"#"];
+                    [what addObject:[@"at " stringByAppendingString:[parts componentsJoinedByString:@"."]]];
+                }
+                if ([op[@"data"] isKindOfClass:NSDictionary.class] && [op[@"data"] count])
+                    [what addObject:[@"answered " stringByAppendingString:
+                        [[[op[@"data"] allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]];
+                if (respOps.count > 1)
+                    [what addObject:[NSString stringWithFormat:@"%lu of %lu in batch", (unsigned long)i + 1, (unsigned long)respOps.count]];
                 static int logged;
                 if (logged++ < 40)
-                    os_log(OS_LOG_DEFAULT, "[TWAB-Integrity] %{public}@ failed: %{public}@ (token %{public}s)", name,
+                    os_log(OS_LOG_DEFAULT, "[TWAB-Integrity] %{public}@ failed: %{public}@ (token %{public}s; %{public}@)", name,
                            msg.length > 120 ? [msg substringToIndex:120] : msg,
-                           [request valueForHTTPHeaderField:@"Client-Integrity"].length ? "sent" : "missing");
+                           [request valueForHTTPHeaderField:@"Client-Integrity"].length ? "sent" : "missing",
+                           what.count ? [what componentsJoinedByString:@"; "] : @"nothing else known");
             }
         }
     }

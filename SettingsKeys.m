@@ -17,6 +17,7 @@ NSString *const TWABKeyDisableWatchLimit         = @"TWDisableWatchLimit";
 NSString *const TWABKeyRecentEmotes              = @"TWRecentEmotes";
 NSString *const TWABKeyHidePickerButton          = @"TWHidePickerButton";
 NSString *const TWABKeyPickerStillEmotes         = @"TWPickerStillEmotes";
+NSString *const TWABKeyEmoteStorageMB            = @"TWEmoteStorageMB";
 NSString *const TWABKeyKeepDeletedMessages       = @"TWKeepDeletedMessages";
 NSString *const TWABKeyHideRecapsBar             = @"TWHideRecapsBar";
 NSString *const TWABKeyHideCreateTab             = @"TWHideCreateTab";

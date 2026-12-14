@@ -5,6 +5,34 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.34 — December 14, 2026
+
+**Emote picker loads much faster on far-away connections.** When 7TV is
+slow to answer each request (common far from its servers), the picker no
+longer mistakes that for a slow connection: it keeps many downloads going
+and stops throwing away half-finished ones while you scroll.
+
+**The picker fills in top to bottom**, and once everything on screen has
+loaded it keeps loading the rest of the channel's emotes in the
+background. Emotes that arrive while the picker is open show up without
+reopening it.
+
+**Emote Storage setting.** Chat → Emote Storage sets how much space saved
+emote images can use: 100 MB, 250 MB, 500 MB (default) or 1 GB.
+
+**No more blank space at the top of Live.** With "Hide From Channels You
+Follow" on, the space it left could stay empty above the first stream.
+
+**Following and unfollowing channels gets through.** Twitch could turn the
+request down as failing its app check.
+
+**Open in TwitchMods follows you around twitch.tv.** After moving to
+another page on the site (like a category), the banner's Open button now
+opens that page instead of the one you first landed on.
+
+**Audio Only on DJ channels.** Channels in Twitch's DJ program now offer
+Audio Only in the player settings like any other channel.
+
 ## v0.1.33 — December 12, 2026
 
 **Sign in with Google and Amazon works.** These used to fail straight away

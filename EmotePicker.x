@@ -17,6 +17,7 @@
 #import "TWABCacheTrim.h"
 #import <UIKit/UIKit.h>
 #import <stdatomic.h>
+#import <os/lock.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -24,6 +25,7 @@
 
 extern NSUserDefaults *tweakDefaults;
 extern NSArray<NSDictionary *> *twab_pickerEmotes(void);
+extern NSString *const TWABEmoteSetsChangedNotification;  // Emotes.x
 extern NSURL *twab_pickerImageURL(NSDictionary *emote);
 extern NSURL *twab_pickerStillImageURL(NSDictionary *emote);
 
@@ -41,6 +43,12 @@ static NSCache<NSURL *, UIImage *> *twab_thumbCache(void) {
         c.countLimit = 3000;
         // Animated thumbnails hold every frame; cap by decoded bytes too.
         c.totalCostLimit = 48 * 1024 * 1024;
+        // Decoded animated thumbnails are the picker's biggest memory use;
+        // on a low-memory warning drop them (they reload from disk in ~25 ms).
+        // Issue #34: iPhone SE warning at 382 MB with the picker open.
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                        object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) { [c removeAllObjects]; }];
     });
     return c;
 }
@@ -158,8 +166,12 @@ static BOOL twab_thumbRecentlyFailed(NSURL *url) {
 @property (nonatomic) BOOL started;
 @property (nonatomic) int attempt;
 @property (nonatomic) BOOL lastTimedOut;  // last try timed out (retry the same 1x, not 2x)
-@property (nonatomic) CFAbsoluteTime startTime;
+@property (nonatomic) CFAbsoluteTime startTime;
 @property (nonatomic) CFAbsoluteTime netStartTime;  // this download began (not counting time in line)
+@property (nonatomic) NSUInteger netBytes;  // bytes this download brought in
+// Order asked for (ahead-of-time loads go newest first).
+@property (nonatomic) NSUInteger seq;
+@property (nonatomic) BOOL fill;  // background fill (after everything else, top down)
 @property (nonatomic) BOOL onNetwork;  // holds a download slot (not a disk read)
 // Asked for ahead of time (rows just below the screen), not shown yet.
 // Doesn't count as shown: the picker itself used to be its owner, and it
@@ -222,8 +234,12 @@ static NSUInteger twab_thumbStillsShown;
 // opens, so a change mid-scroll can't leave half the grid switched.
 static BOOL twab_pickerStillsOnly;
 
+static double twab_thumbRecentMedian(void);
+static double twab_thumbBaseSecs;
+static NSUInteger twab_thumbFilled;  // background fill loads started
 static void twab_logThumbStats(NSString *when) {
-    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] stills %lu shown", (unsigned long)twab_thumbStillsShown);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] stills %lu shown; %lu filled in the background; %lu downloads at once; downloads take %.1f s (quickest %.1f s)",
+           (unsigned long)twab_thumbStillsShown, (unsigned long)twab_thumbFilled, (unsigned long)twab_thumbNetLimit, twab_thumbRecentMedian(), twab_thumbBaseSecs);
     os_log(OS_LOG_DEFAULT, "[TWAB-Picker] thumbnails %{public}@: %lu loaded (%lu from disk; avg %.0f ms: download %.0f, decode %.0f; slowest %.0f ms), %lu failed, %lu dropped (scrolled past before starting), %lu downloading, %lu waiting (peak %lu), %lu stopped after scrolling past, %lu backup requests (%lu came first)",
            when, (unsigned long)twab_thumbLoaded, (unsigned long)twab_thumbFromDisk, twab_thumbLoaded ? twab_thumbTotalMs / twab_thumbLoaded : 0,
            twab_thumbLoaded ? twab_thumbNetMs / twab_thumbLoaded : 0, twab_thumbLoaded ? twab_thumbDecodeMs / twab_thumbLoaded : 0,
@@ -243,6 +259,9 @@ static BOOL twab_shownThumbsPending(void);
 // while a thumbnail on screen is still missing: the screen fills first.
 static TWABThumbLoad *twab_nextThumb(NSMutableArray<NSURL *> *q, NSURL **outURL, BOOL holdAhead) {
     BOOL hold = NO, checked = NO;
+    TWABThumbLoad *best = nil;
+    NSURL *bestURL = nil;
+    double bestKey = 0;
     for (NSInteger i = (NSInteger)q.count - 1; i >= 0; i--) {
         NSURL *url = q[i];
         TWABThumbLoad *load = twab_thumbLoads()[url];
@@ -258,15 +277,39 @@ static TWABThumbLoad *twab_nextThumb(NSMutableArray<NSURL *> *q, NSURL **outURL,
             if (!checked) { hold = twab_shownThumbsPending(); checked = YES; }
             if (hold) continue;  // stays in line
         }
-        [q removeObjectAtIndex:i];
-        *outURL = url;
-        return load;
+        // Highest on screen first, left to right. Newest-first (and newest
+        // batch first) filled the screen from the bottom up, since scrolling
+        // down asks for each lower row after the one above it. Rows scrolled
+        // past are already dropped above, so on-screen order is enough.
+        // Not shown yet (asked for ahead of time): after everything shown.
+        double key = DBL_MAX;
+        for (id owner in load.owners.allObjects)
+            if ([owner isKindOfClass:UIView.class]) {
+                CGRect f = ((UIView *)owner).frame;
+                key = MIN(key, f.origin.y * 10000 + f.origin.x);
+            }
+        if (key == DBL_MAX) key = load.fill ? 2e15 + load.seq   // background fill: top down, last
+                                            : 1e15 - load.seq;  // ahead of time: newest first, as before
+        if (!best || key < bestKey) { best = load; bestURL = url; bestKey = key; }
     }
-    return nil;
+    if (!best) return nil;
+    [q removeObject:bestURL];
+    *outURL = bestURL;
+    return best;
 }
 
 // Main thread. Starts waiting loads while slots are free, newest first:
 // disk reads in their lane, downloads in theirs.
+// Background fill: once nothing on screen is waiting, the rest of the
+// picker's emotes load from the top, using at most half the download slots,
+// so one visit fills the channel (issue #34: a user had to scroll to every
+// row). Off while downloads are in trouble (a cut or timeout in the last
+// 10 s); a cut also stops running ones (nothing shows them).
+static NSURL *(^twab_thumbFillSource)(void);  // set by the open picker
+
+static CFAbsoluteTime twab_thumbTroubleAt;
+static void twab_requestThumb(NSURL *url, id owner, void (^done)(UIImage *img), BOOL ahead);
+
 static void twab_pumpThumbs(void) {
     NSURL *url;
     TWABThumbLoad *load;
@@ -274,6 +317,19 @@ static void twab_pumpThumbs(void) {
         twab_startThumbTask(url, load);
     while (twab_thumbRunning < twab_thumbNetLimit && (load = twab_nextThumb(twab_thumbNetQueue(), &url, YES)))
         twab_startThumbDownload(url, load);
+    static BOOL filling;
+    if (filling || !twab_thumbFillSource || twab_thumbQueue().count || twab_thumbNetQueue().count) return;
+    if (CFAbsoluteTimeGetCurrent() - twab_thumbTroubleAt < 10) return;
+    filling = YES;
+    NSUInteger cap = MAX(2ul, twab_thumbNetLimit / 2);
+    while (twab_thumbRunning + twab_thumbDiskRunning < cap) {
+        NSURL *next = twab_thumbFillSource();
+        if (!next) break;
+        twab_thumbFilled++;
+        twab_requestThumb(next, nil, ^(UIImage *img) {}, YES);
+        twab_thumbLoads()[next].fill = YES;
+    }
+    filling = NO;
 }
 
 // Main thread. A download finished: timeouts shrink the slots (at most once
@@ -284,43 +340,85 @@ static void twab_pumpThumbs(void) {
 // (70, 7 of them useful) and a new section waited behind 47 downloads
 // (avg 27 s, slowest 74 s). Fast ones (under 2.5 s) grow the limit; slow
 // ones (4 s+, when a backup would start) cut it like a timeout.
-static void twab_thumbNetResult(BOOL ok, NSError *e, double secs) {
-    // One more slot per full round of successes (as many as the current
-    // limit), not per success: +1 each grew 24 back to 48 in 8 s and the
-    // next burst timed out again (2026-12-11 log: 48→24 three times).
+// How many download at once, from how long downloads take compared with
+// the quickest small one since the picker opened (the connection's own
+// delay). A full connection makes downloads take many times that; a far
+// away or slow-to-answer server doesn't (with many at once each still
+// takes about the delay). A fixed "4 s+ is slow" cut issue #34's 300 Mbit
+// user (7TV answering after 0.4-0.7 s) to 4 at once: ~1000 emotes took 6-7
+// min. Comparing data per second at each limit (t3-t10, 2026-12-13) swung
+// 16 <-> 48 on 2 Mbps: flicks cancel downloads mid-way, so readings jumped
+// 47-155 KB/s within a minute. The middle of the last 8 download times is
+// steadier than any one.
+static double twab_thumbBaseSecs;      // quickest small download (main thread)
+static double twab_thumbRecent[8];
+static NSUInteger twab_thumbRecentN;
+
+static double twab_thumbRecentMedian(void) {
+    NSUInteger n = MIN(twab_thumbRecentN, 8ul);
+    if (n < 6) return 0;
+    double v[8];
+    memcpy(v, twab_thumbRecent, sizeof v);
+    for (NSUInteger i = 1; i < n; i++)
+        for (NSUInteger j = i; j > 0 && v[j - 1] > v[j]; j--) { double t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+    return v[n / 2];
+}
+
+static void twab_thumbRatesReset(void) {
+    twab_thumbBaseSecs = 0;
+    twab_thumbRecentN = 0;
+}
+
+static void twab_thumbNetResult(BOOL ok, NSError *e, double secs, NSUInteger bytes) {
+    // One more slot per full round of quick downloads (as many as the
+    // current limit), not per download: +1 each grew 24 back to 48 in 8 s
+    // and the next burst timed out again (2026-12-11 log: 48→24 three times).
     static NSUInteger successes;
-    BOOL slow = ok && secs >= 4;
-    if (ok && !slow) {
-        if (secs >= 2.5) return;  // neither fast nor slow: hold
+    static CFAbsoluteTime lastTimeout, lastCut;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL timedOut = e.code == NSURLErrorTimedOut;
+    if (timedOut) lastTimeout = now;
+    if (ok) {
+        if (bytes < 40 * 1024 && (twab_thumbBaseSecs == 0 || secs < twab_thumbBaseSecs)) twab_thumbBaseSecs = secs;
+        twab_thumbRecent[twab_thumbRecentN++ % 8] = secs;
+    }
+    double median = twab_thumbRecentMedian(), base = MAX(twab_thumbBaseSecs, 0.25);
+    BOOL full = median > 0 && median >= MAX(4.0, base * 4);
+    BOOL quick = median > 0 && median < MAX(2.5, base * 2.5);
+    // Not in trouble for 15 s: backups and unseen downloads allowed again.
+    if (!full && !timedOut && now - lastTimeout > 15 && now - lastCut > 15 && atomic_load(&twab_thumbNetStruggling))
+        atomic_store(&twab_thumbNetStruggling, NO);
+    if (ok && quick) {
         if (twab_thumbNetLimit < TWAB_THUMB_SLOTS && ++successes >= twab_thumbNetLimit) {
             successes = 0;
             twab_thumbNetLimit = MIN(TWAB_THUMB_SLOTS, twab_thumbSlowStart ? twab_thumbNetLimit * 2 : twab_thumbNetLimit + 1);
-            if (twab_thumbNetLimit == TWAB_THUMB_SLOTS) atomic_store(&twab_thumbNetStruggling, NO);
+            twab_pumpThumbs();
         }
         return;
     }
-    if (!slow && e.code != NSURLErrorTimedOut) return;
+    if (!full && !timedOut) return;  // hold
     twab_thumbSlowStart = NO;
-    static CFAbsoluteTime lastCut;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - lastCut < 3 || twab_thumbNetLimit <= TWAB_THUMB_MIN_SLOTS) return;
     lastCut = now;
+    twab_thumbTroubleAt = now;
     successes = 0;
+    twab_thumbRecentN = 0;  // judge the new limit on its own downloads
+    NSUInteger wasLimit = twab_thumbNetLimit;
     twab_thumbNetLimit = MAX(TWAB_THUMB_MIN_SLOTS, twab_thumbNetLimit / 2);
     atomic_store(&twab_thumbNetStruggling, YES);
     // Ahead-of-time downloads already running give way to what's on screen.
     for (NSURL *u in twab_thumbLoads().allKeys) twab_cancelUnseenDownload(u, twab_thumbLoads()[u]);
-    if (twab_thumbSlotCuts++ < 5)
-        os_log(OS_LOG_DEFAULT, "[TWAB-Picker] downloads %{public}s; now %lu at once (no backup requests until they recover)",
-               slow ? [NSString stringWithFormat:@"slow (%.1f s)", secs].UTF8String : "timing out",
-               (unsigned long)twab_thumbNetLimit);
+    if (twab_thumbSlotCuts++ < 8)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Picker] downloads %{public}s; %lu -> %lu at once",
+               timedOut ? "timing out" : [NSString stringWithFormat:@"slow (middle of last 8: %.1f s, quickest %.1f s)", median, base].UTF8String,
+               (unsigned long)wasLimit, (unsigned long)twab_thumbNetLimit);
 }
 
 // Main thread. Called with the decoded image (nil on failure).
 static void twab_thumbFinished(NSURL *url, TWABThumbLoad *load, UIImage *img, NSInteger status, NSError *e) {
     if (load.onNetwork) {
         twab_thumbRunning--;
-        twab_thumbNetResult(img != nil, e, CFAbsoluteTimeGetCurrent() - load.netStartTime);
+        twab_thumbNetResult(img != nil, e, CFAbsoluteTimeGetCurrent() - load.netStartTime, img ? load.netBytes : 0);
     } else {
         twab_thumbDiskRunning--;
     }
@@ -385,6 +483,7 @@ static void twab_finishThumbData(NSURL *url, TWABThumbLoad *load, NSData *d, NSI
     }
     CFAbsoluteTime decoded = CFAbsoluteTimeGetCurrent();
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!fromDisk) load.netBytes = d.length;
         if (img) {
             twab_thumbNetMs += (got - load.startTime) * 1000;
             twab_thumbDecodeMs += (decoded - got) * 1000;
@@ -540,6 +639,10 @@ static void twab_requestThumb(NSURL *url, id owner, void (^done)(UIImage *img), 
     }
     if (ahead) load.prefetched = YES;
     else [load.owners addObject:owner];
+    if (!load.started) {
+        static NSUInteger seq;
+        load.seq = ++seq;
+    }
     [load.callbacks addObject:[done copy]];
     if (!load.started) {
         // On screen: (re)join the line at the newest end. Just below the
@@ -891,6 +994,7 @@ static BOOL twab_shownThumbsPending(void) {
     NSArray<NSString *> *_titles;
     NSArray<NSArray<NSDictionary *> *> *_sections;
     UISearchBar *_searchBar;
+    NSUInteger _fillSection, _fillItem;  // background fill position
     UICollectionView *_collectionView;
     UILabel *_emptyLabel;
 }
@@ -955,9 +1059,29 @@ static BOOL twab_shownThumbsPending(void) {
     ]];
 
     twab_pickerOpen = YES;
+    twab_thumbRatesReset();  // the connection may differ from last time
+    __weak typeof(self) weakFill = self;
+    twab_thumbFillSource = ^NSURL *{ return [weakFill nextFillURL]; };
     twab_pickerStillsOnly = [tweakDefaults boolForKey:TWABKeyPickerStillEmotes];
     _all = twab_pickerEmotes();
     [self rebuildForQuery:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(emoteSetsChanged:)
+                                               name:TWABEmoteSetsChangedNotification object:nil];
+}
+
+// A channel's emote list arrived while the picker is open (see Emotes.x):
+// add them in place, once the burst of set loads settles.
+- (void)emoteSetsChanged:(NSNotification *)n {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reloadEmoteList) object:nil];
+    [self performSelector:@selector(reloadEmoteList) withObject:nil afterDelay:0.3];
+}
+
+- (void)reloadEmoteList {
+    NSArray *now = twab_pickerEmotes();
+    if (now.count == _all.count) return;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] emote list grew while open: %lu -> %lu", (unsigned long)_all.count, (unsigned long)now.count);
+    _all = now;
+    [self rebuildForQuery:_searchBar.text];
 }
 
 - (void)close {
@@ -997,6 +1121,7 @@ static BOOL twab_shownThumbsPending(void) {
         if (global.count)  { [titles addObject:@"Global"];         [sections addObject:global]; }
     }
     _titles = titles;
+    _fillSection = _fillItem = 0;
     _sections = sections;
     [_collectionView reloadData];
 
@@ -1097,9 +1222,23 @@ static BOOL twab_shownThumbsPending(void) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+// Next emote (top down) not in memory, on disk, loading or recently failed.
+- (NSURL *)nextFillURL {
+    while (_fillSection < _sections.count) {
+        NSArray *sec = _sections[_fillSection];
+        if (_fillItem >= sec.count) { _fillSection++; _fillItem = 0; continue; }
+        NSURL *url = [self thumbURLAt:[NSIndexPath indexPathForItem:_fillItem++ inSection:_fillSection]];
+        if (!url || [twab_thumbCache() objectForKey:url] || twab_thumbLoads()[url] || twab_thumbRecentlyFailed(url)) continue;
+        if ([NSFileManager.defaultManager fileExistsAtPath:twab_thumbFile(url)]) continue;
+        return url;
+    }
+    return nil;
+}
+
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     twab_pickerOpen = NO;
+    twab_thumbFillSource = nil;
     twab_logThumbStats(@"when the picker closed");
     twab_dropWaitingThumbs();
     NSString *word = _pendingWord;

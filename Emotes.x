@@ -168,6 +168,29 @@ static NSDictionary *twab_entryForFakeId(NSString *fakeId);
 static void twab_loadChannelEmotes(NSString *roomId);
 static void twab_noteSentChatRequest(NSURLRequest *request);
 
+// What the stream's access token was issued for (feed previews got ads
+// through a proxy that full streams didn't, 2026-12-13): player type,
+// platform and the ad flag only, never the rest of the token.
+static void twab_logPlaylistToken(NSURL *url) {
+    static int logged;
+    if (logged >= 40) return;
+    NSString *tokenText = nil;
+    for (NSURLQueryItem *q in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems)
+        if ([q.name isEqualToString:@"token"]) tokenText = q.value;
+    NSDictionary *t = tokenText ? [NSJSONSerialization JSONObjectWithData:[tokenText dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+    if (![t isKindOfClass:NSDictionary.class]) {
+        logged++;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Token] playlist token %{public}s", tokenText ? "not JSON" : "missing");
+        return;
+    }
+    logged++;
+    id (^f)(NSString *) = ^id(NSString *k) { id v = t[k]; return v && v != (id)kCFNull ? v : @"-"; };
+    NSString *path = url.path.lastPathComponent.stringByDeletingPathExtension;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Token] %{public}@: player_type=%{public}@ platform=%{public}@ show_ads=%{public}@ (%{public}s)",
+           path.length ? path : @"?", f(@"player_type"), f(@"platform"), f(@"show_ads"),
+           [url.path containsString:@"/vod/"] ? "VOD" : "live");
+}
+
 static BOOL twab_isAccessTokenRequest(NSURLRequest *request) {
     NSData *body = request.HTTPBody;
     if (!body.length) return NO;
@@ -464,6 +487,19 @@ static void twab_registerEmote(NSString *word, NSString *provider,
     NSString *roomKey = room.length ? room : TWAB_GLOBAL_ROOM;
     dispatch_barrier_async(twab_emoteQueue(), ^{
         twab_registerEmoteLocked(word, provider, realId, roomKey, animated, ratio);
+    });
+}
+
+// A set finished registering: tell an open emote picker (it adds them in
+// place). Queued behind the set's registrations. Without it, a picker opened
+// before a big 7TV list arrived (2.3 MB, 21 s on a slow connection after
+// Reload Emotes) showed only BTTV/FFZ until it was reopened.
+NSString *const TWABEmoteSetsChangedNotification = @"TWABEmoteSetsChanged";
+static void twab_emoteSetsChanged(void) {
+    dispatch_barrier_async(twab_emoteQueue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:TWABEmoteSetsChangedNotification object:nil];
+        });
     });
 }
 
@@ -829,6 +865,7 @@ static void twab_load7TVSetTry(NSString *url, NSString *room, int attempt) {
         if (cacheEntries.count)
             twab_saveEmotesToDisk([NSString stringWithFormat:@"%@_7tv", roomKey], cacheEntries);
         twab_featureWorked(@"emotes-7tv-loaded");
+        twab_emoteSetsChanged();
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] 7TV +%lu (%lu zero-width) %{public}@",
                (unsigned long)n, (unsigned long)zw, url);
     }] resume];
@@ -876,6 +913,7 @@ static void twab_loadBTTVChannelTry(NSString *roomId, int attempt) {
         }
         if (cacheEntries.count)
             twab_saveEmotesToDisk([NSString stringWithFormat:@"%@_bttv", roomId], cacheEntries);
+        twab_emoteSetsChanged();
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] BTTV channel +%lu room=%{public}@",
                (unsigned long)n, roomId);
     }] resume];
@@ -915,6 +953,7 @@ static void twab_loadBTTVGlobal(void) {
         }
         if (cacheEntries.count)
             twab_saveEmotesToDisk(@"__global___bttv", cacheEntries);
+        twab_emoteSetsChanged();
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] BTTV global +%lu", (unsigned long)n);
     }] resume];
 }
@@ -963,6 +1002,7 @@ static void twab_loadFFZSetTry(NSString *url, NSString *room, int attempt) {
         }
         if (cacheEntries.count)
             twab_saveEmotesToDisk([NSString stringWithFormat:@"%@_ffz", roomKey], cacheEntries);
+        twab_emoteSetsChanged();
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] FFZ +%lu %{public}@", (unsigned long)n, url);
     }] resume];
 }
@@ -1311,6 +1351,23 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
     // Other API requests go direct, so content settings follow the viewer.
     BOOL isGql = [request.URL.host isEqualToString:@"gql.twitch.tv"] &&
                  twab_isAccessTokenRequest(request);
+    if ([request.URL.host isEqualToString:@"gql.twitch.tv"] && request.HTTPBody.length) {
+        NSData *b = request.HTTPBody;
+        BOOL mentionsToken = [b rangeOfData:[@"ccessToken" dataUsingEncoding:NSUTF8StringEncoding] options:0
+                                      range:NSMakeRange(0, b.length)].location != NSNotFound;
+        if (mentionsToken) {
+            id j = [NSJSONSerialization JSONObjectWithData:b options:0 error:nil];
+            NSMutableArray *names = [NSMutableArray array];
+            for (id op in [j isKindOfClass:NSArray.class] ? j : (j ? @[j] : @[]))
+                if ([op isKindOfClass:NSDictionary.class] && [op[@"operationName"] isKindOfClass:NSString.class])
+                    [names addObject:op[@"operationName"]];
+            static int logged;
+            if (logged++ < 40)
+                os_log(OS_LOG_DEFAULT, "[TWAB-Token] token request %{public}@: %{public}s",
+                       names.count ? [names componentsJoinedByString:@","] : @"(no name)",
+                       isGql ? (proxyEnabled ? "recognized, via proxy" : "recognized, proxy off") : "NOT recognized, sent direct");
+        }
+    }
     // Proxy variant playlists (.m3u8) and video-weaver hosts but NOT
     // raw .ts segment fetches — those are bulk video data that would
     // kill throughput if tunnelled through the proxy.
@@ -1327,6 +1384,7 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
             os_log(OS_LOG_DEFAULT,
                 "[TWAB-URL] master playlist seen host=%{public}@ proxyEnabled=%d proxies=%lu",
                 request.URL.host, proxyEnabled, (unsigned long)proxyAddrs.count);
+            twab_logPlaylistToken(request.URL);
         }
 
         if (isMasterPlaylist && twab_userIsAdExempt(request.URL.query)) {

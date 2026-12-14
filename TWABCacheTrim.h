@@ -15,6 +15,12 @@ void twab_emoteImageCacheNoteWrite(BOOL picker, unsigned long long bytes);
 // Deletes every cached emote image (Reload Emotes). Runs in the background.
 void twab_clearEmoteImageCaches(void);
 
+// Emote Storage setting: total MB, the choices, and a trim with the new
+// limit right away (after the setting changes).
+NSInteger twab_emoteStorageMB(void);
+NSArray<NSNumber *> *twab_emoteStorageOptions(void);
+void twab_emoteStorageChanged(void);
+
 // Folder paths, created if missing.
 NSString *twab_chatEmoteImageDir(void);
 NSString *twab_pickerThumbDir(void);

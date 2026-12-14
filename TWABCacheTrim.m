@@ -3,12 +3,25 @@
 #import <stdatomic.h>
 #import "TWABCacheTrim.h"
 #import "TWABLogTools.h"
+#import "SettingsKeys.h"
+
+extern NSUserDefaults *tweakDefaults;
 
 // Chat images are 2x files, padded for chat; picker thumbnails are 1x (a
-// 1000-emote channel is ~33 MB of them). Without limits both grew until iOS
-// cleared Caches on its own.
-static const unsigned long long TWAB_CHAT_IMAGE_LIMIT = 300ULL * 1024 * 1024;
-static const unsigned long long TWAB_PICKER_IMAGE_LIMIT = 200ULL * 1024 * 1024;
+// 1000-emote channel is ~33-45 MB of them). Without limits both grew until
+// iOS cleared Caches on its own.
+// Emote Storage setting (Chat page): 100 MB / 250 MB / 500 MB / 1 GB, split
+// 60% chat, 40% picker. 500 is the old fixed 300 + 200; one very big channel
+// fully loaded is ~45 MB picker + ~9 MB chat (issue #34 log, extraemily).
+NSArray<NSNumber *> *twab_emoteStorageOptions(void) { return @[@100, @250, @500, @1000]; }
+
+NSInteger twab_emoteStorageMB(void) {
+    NSInteger mb = [tweakDefaults integerForKey:TWABKeyEmoteStorageMB];
+    return [twab_emoteStorageOptions() containsObject:@(mb)] ? mb : 500;
+}
+
+static unsigned long long twab_chatImageLimit(void) { return (unsigned long long)twab_emoteStorageMB() * 1048576ULL / 10 * 6; }
+static unsigned long long twab_pickerImageLimit(void) { return (unsigned long long)twab_emoteStorageMB() * 1048576ULL / 10 * 4; }
 static const NSTimeInterval TWAB_PICKER_MAX_AGE = 30 * 24 * 3600;
 
 static _Atomic unsigned long long twab_chatBytes, twab_pickerBytes;
@@ -86,13 +99,15 @@ static void twab_trimEmoteImageCaches(void) {
     dispatch_async(q, ^{
         // Measure both, then store both, so a status read never sees one new
         // and one old figure.
-        unsigned long long chat = twab_trimDir(twab_chatEmoteImageDir(), TWAB_CHAT_IMAGE_LIMIT, 0, "chat");
-        unsigned long long picker = twab_trimDir(twab_pickerThumbDir(), TWAB_PICKER_IMAGE_LIMIT, TWAB_PICKER_MAX_AGE, "picker");
+        unsigned long long chat = twab_trimDir(twab_chatEmoteImageDir(), twab_chatImageLimit(), 0, "chat");
+        unsigned long long picker = twab_trimDir(twab_pickerThumbDir(), twab_pickerImageLimit(), TWAB_PICKER_MAX_AGE, "picker");
         atomic_store(&twab_chatBytes, chat);
         atomic_store(&twab_pickerBytes, picker);
         atomic_store(&twab_cacheMeasured, YES);
     });
 }
+
+void twab_emoteStorageChanged(void) { twab_trimEmoteImageCaches(); }
 
 void twab_emoteImageCacheNoteWrite(BOOL picker, unsigned long long bytes) {
     atomic_fetch_add(picker ? &twab_pickerBytes : &twab_chatBytes, bytes);
@@ -131,7 +146,7 @@ __attribute__((constructor)) static void twab_cacheTrimInit(void) {
     twab_statusRegister(@"Emote storage", ^NSString *{
         if (!atomic_load(&twab_cacheMeasured)) return @"measuring…";
         return [NSString stringWithFormat:@"chat images %.1f MB (limit %.0f), picker %.1f MB (limit %.0f)",
-                atomic_load(&twab_chatBytes) / 1048576.0, TWAB_CHAT_IMAGE_LIMIT / 1048576.0,
-                atomic_load(&twab_pickerBytes) / 1048576.0, TWAB_PICKER_IMAGE_LIMIT / 1048576.0];
+                atomic_load(&twab_chatBytes) / 1048576.0, twab_chatImageLimit() / 1048576.0,
+                atomic_load(&twab_pickerBytes) / 1048576.0, twab_pickerImageLimit() / 1048576.0];
     });
 }

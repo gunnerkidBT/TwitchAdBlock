@@ -318,7 +318,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case TWABPageAdBlock:
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
-            return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6], @"title": LOC(@"settings.section.emotes", @"Emotes")},
+            return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
                      @{@"s": @2, @"rows": @[@4, @2], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")}];
         case TWABPagePlayback:
@@ -580,6 +580,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                              on:[tweakDefaults boolForKey:TWABKeyPickerStillEmotes]
                                          action:@selector(pickerStillEmotesSwitchChanged:)
                                      identifier:@"PickerStillEmotesSwitch"];
+            if (indexPath.row == 6) return [self emoteStorageCell];
         {
             NSString *desc = LOC(@"settings.emotes.reload.desc", @"Clear saved emotes and their images and download them again. Use it if emotes look wrong or are missing.");
             unsigned long long bytes = twab_emoteImageCacheBytes();
@@ -1697,9 +1698,53 @@ static BOOL twab_hasDeferredMenus(void) {
 }
 
 // Chat rows: auto-claim, 3rd-party emotes, keep deleted messages, emote
-// size, text size, still emotes in the picker, reload emotes (always last).
+// size, text size, still emotes in the picker, emote storage, reload emotes
+// (always last).
 - (NSInteger)chatRowCount {
-    return 7;
+    return 8;
+}
+
+static NSString *twab_storageTitle(NSInteger mb) {
+    return mb >= 1000 ? [NSString stringWithFormat:@"%ld GB", (long)(mb / 1000)]
+                      : [NSString stringWithFormat:@"%ld MB", (long)mb];
+}
+
+// Emote Storage: a menu row like Default Quality.
+- (UITableViewCell *)emoteStorageCell {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"EmoteStorageCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmoteStorageCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    [self twab_styleCell:cell
+                   title:LOC(@"settings.emotestorage.title", @"Emote Storage")
+                subtitle:LOC(@"settings.emotestorage.desc", @"Space for saved emote images, so emotes you've seen show instantly. The oldest are removed when it's full.")
+                   color:nil titleColor:nil];
+    NSInteger current = twab_emoteStorageMB();
+    id menu = nil;
+    if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        NSMutableArray *actions = [NSMutableArray array];
+        __weak typeof(self) weakSelf = self;
+        for (NSNumber *option in twab_emoteStorageOptions()) {
+            NSInteger value = option.integerValue;
+            UIAction *a = [UIAction actionWithTitle:twab_storageTitle(value) image:nil identifier:nil
+                                            handler:^(__kindof UIAction *_) {
+                [tweakDefaults setInteger:value forKey:TWABKeyEmoteStorageMB];
+                twab_emoteStorageChanged();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf.tableView reloadData];
+                });
+            }];
+            a.state = value == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [actions addObject:a];
+        }
+        menu = [UIMenu menuWithTitle:@"" children:actions];
+#pragma clang diagnostic pop
+    }
+    [self twab_setMenu:menu value:twab_storageTitle(current) onCell:cell];
+    return cell;
 }
 
 // Declutter rows, grouped by where each item shows up. Names map to cells in
@@ -2048,7 +2093,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyPickerStillEmotes,
+              TWABKeyKeepDeletedMessages, TWABKeyPickerStillEmotes, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

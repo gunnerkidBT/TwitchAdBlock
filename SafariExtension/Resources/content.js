@@ -32,16 +32,17 @@
   new MutationObserver(function () { dropAppStoreBanner(document); })
     .observe(document.documentElement, { childList: true, subtree: true });
 
-  const target = targetFor(location);
-  if (!target) return;
+  let target = targetFor(location);
   // Open the app straight away; the banner stays for anyone who taps Cancel.
-  try { location.replace(target); } catch (e) {}
+  if (target) { try { location.replace(target); } catch (e) {} }
 
   // Safari's banner layout: icon, name, one line, button, close.
   const DISMISSED = 'twitchmods-banner-closed';
   function showBanner() {
+    const existing = document.getElementById('twitchmods-banner');
+    if (!target) { if (existing) existing.remove(); return; }
+    if (existing) { existing.shadowRoot.querySelector('.open').href = target; return; }
     try { if (sessionStorage.getItem(DISMISSED)) return; } catch (e) {}
-    if (document.getElementById('twitchmods-banner')) return;
     const api = typeof browser !== 'undefined' ? browser : (typeof chrome !== 'undefined' ? chrome : null);
     const icon = api && api.runtime && api.runtime.getURL ? api.runtime.getURL('images/icon-128.png') : '';
 
@@ -84,4 +85,16 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showBanner);
   else showBanner();
+
+  // twitch.tv changes pages without reloading (tapping a category, a channel,
+  // a video), so this script doesn't run again: follow the address and keep
+  // the banner's Open pointing at the page that's showing now.
+  let lastHref = location.href;
+  setInterval(function () {
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    if (new URLSearchParams(location.search).has('web')) return;
+    target = targetFor(location);
+    if (document.body) showBanner();
+  }, 500);
 })();

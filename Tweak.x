@@ -411,8 +411,35 @@ static NSString *twab_headerNamed(NSDictionary *headers, NSString *name) {
   return nil;
 }
 
+// React Native can hand its GraphQL body over as a stream, which can't be
+// searched. Read it into a normal body (GraphQL bodies are small).
+static NSURLRequest *twab_unstreamGQLBody(NSURLRequest *request) {
+  NSInputStream *in = request.HTTPBodyStream;
+  if (request.HTTPBody.length || !in) return request;
+  NSMutableData *d = [NSMutableData data];
+  uint8_t buf[16384];
+  [in open];
+  NSInteger n;
+  while ((n = [in read:buf maxLength:sizeof buf]) > 0) {
+    [d appendBytes:buf length:(NSUInteger)n];
+    if (d.length > 4 * 1024 * 1024) break;
+  }
+  BOOL failed = n < 0 || d.length > 4 * 1024 * 1024;
+  [in close];
+  NSMutableURLRequest *m = request.mutableCopy;
+  m.HTTPBodyStream = nil;
+  m.HTTPBody = d;
+  static int logged;
+  if (logged++ < 3 || failed)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Integrity] read a streamed GraphQL body (%lu bytes%{public}s)",
+           (unsigned long)d.length, failed ? ", incomplete" : "");
+  return m;
+}
+
 NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
-  if (![request.URL.host isEqualToString:@"gql.twitch.tv"] || !request.HTTPBody.length) return request;
+  if (![request.URL.host isEqualToString:@"gql.twitch.tv"]) return request;
+  request = twab_unstreamGQLBody(request);
+  if (!request.HTTPBody.length) return request;
   NSDictionary *headers = request.allHTTPHeaderFields;
   NSString *integrity = twab_headerNamed(headers, @"Client-Integrity");
   if (integrity.length) {
@@ -428,8 +455,19 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
   // version; likely the same integrity check. Same fix, untested until a
   // username can be changed (once per 60 days).
   BOOL isRename = !isList && [reqBody rangeOfData:[@"ChangeUsername" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:all].location != NSNotFound;
-  if (!isList && !isRename) return request;
-  NSString *what = isRename ? @"username change" : @"list page";
+  // Follow / unfollow: refused by the integrity check when sent without a
+  // token (seen 2026-12-13: "failed integrity check" at unfollowUser).
+  NSString *lowerBody = (isList || isRename) ? nil
+      : [[NSString alloc] initWithData:reqBody encoding:NSUTF8StringEncoding].lowercaseString;
+  BOOL isFollow = [lowerBody containsString:@"followuser"];
+  // Drops progress on a channel (channelDropCampaignsProgress): refused
+  // without a token, seen 2026-12-13 in a batch of 6 as a stream opened.
+  BOOL isDrops = !isFollow && [lowerBody containsString:@"dropcampaignsprogress"];
+  if (!isList && !isRename && !isFollow && !isDrops) return request;
+  NSString *what = isRename ? @"username change" : isFollow ? @"follow/unfollow" : isDrops ? @"drops progress" : @"list page";
+  if (isFollow)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Account] follow/unfollow sent %{public}s an integrity token",
+           integrity.length ? "with" : "without");
   if (isRename)
     os_log(OS_LOG_DEFAULT, "[TWAB-Account] username change sent %{public}s an integrity token",
            integrity.length ? "with" : "without");
@@ -451,7 +489,7 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
                                  what, token.length ? " (device differs)" : "");
     }
   }
-  if (isRename) return request;
+  if (isRename || isFollow || isDrops) return request;
   id body = [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:NSJSONReadingMutableContainers error:nil];
   BOOL changed = NO;
   for (id op in [body isKindOfClass:NSArray.class] ? body : (body ? @[body] : @[])) {
@@ -694,7 +732,29 @@ static void *hook_swift_unknownObjectWeakLoadStrong(void *ref) {
 // Also traces every response carrying such a field, so a new source shows up
 // in the log. (A key split across two chunks would slip past; rare, and the
 // JSON-level pass catches whole documents anyway.)
+// Audio Only on DJ channels: Twitch's player hides the Audio Only option for
+// channels in its DJ program (isParticipatingDJ, "disabled due to DMCA
+// licensing restrictions"). Report every channel as not participating; the
+// option still needs the stream to offer an audio-only rendition.
+static NSData *twab_rewriteDJBytes(NSData *data, NSURLRequest *request) {
+  if (data.length < 20 || ![request.URL.host isEqualToString:@"gql.twitch.tv"]) return data;
+  NSData *needle = [@"\"isParticipatingDJ\":true" dataUsingEncoding:NSUTF8StringEncoding];
+  if ([data rangeOfData:needle options:0 range:NSMakeRange(0, data.length)].location == NSNotFound) return data;
+  NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  if (!s) return data;
+  NSUInteger count = 0;
+  NSString *out = [s stringByReplacingOccurrencesOfString:@"\"isParticipatingDJ\":true" withString:@"\"isParticipatingDJ\":false"
+                                                  options:0 range:NSMakeRange(0, s.length)];
+  for (NSRange r = [s rangeOfString:@"\"isParticipatingDJ\":true"]; r.location != NSNotFound;
+       r = [s rangeOfString:@"\"isParticipatingDJ\":true" options:0 range:NSMakeRange(NSMaxRange(r), s.length - NSMaxRange(r))])
+    count++;
+  static int logged;
+  if (logged++ < 10) os_log(OS_LOG_DEFAULT, "[TWAB-DJ] DJ channel: allowed Audio Only (%lu in response)", (unsigned long)count);
+  return [out dataUsingEncoding:NSUTF8StringEncoding] ?: data;
+}
+
 static NSData *twab_rewriteWatchLimitBytes(NSData *data, NSURLRequest *request, NSString *via) {
+  data = twab_rewriteDJBytes(data, request);
   if (data.length < 20 || ![tweakDefaults boolForKey:TWABKeyAdBlockEnabled] ||
       ![tweakDefaults boolForKey:TWABKeyDisableWatchLimit]) return data;
   if ([data rangeOfData:[@"atchSeconds\"" dataUsingEncoding:NSUTF8StringEncoding]
@@ -1021,7 +1081,9 @@ static void twab_emoteNetEnd(NSURL *url, CFAbsoluteTime firstByte, double padMs,
   if (total > 1000) atomic_fetch_add(&twab_emoteNetSlow, 1);
   if (total > 1000)
     os_log(OS_LOG_DEFAULT, "[TWAB-EmoteNet] slow: %.0fms total, first byte after %.0fms, processing %.0fms, %lu bytes %{public}@%{public}@",
-           total, firstByte ? (firstByte - st.doubleValue) * 1000 : -1, padMs,
+           // Two requests for one URL can share the start time; a first byte
+           // from before it (issue #34 log: -853ms) is unknown, not negative.
+           total, firstByte > st.doubleValue ? (firstByte - st.doubleValue) * 1000 : -1, padMs,
            (unsigned long)bytes, url.host, url.path);
 }
 
@@ -2453,9 +2515,59 @@ static void twab_chipsPropsUpdated(UIView *chips) {
   twab_nudgeChipsVisible(scroll, top);
 }
 
+// Diagnostic: what sits at the top of the Live feed (blank space report,
+// 2026-12-13). Rows' testIDs, frames and the first named views inside them.
+static void twab_dumpFeedTopIn(UIView *v, int depth, NSMutableArray *out) {
+  if (depth > 6 || out.count > 12) return;
+  for (UIView *sub in v.subviews) {
+    NSString *t = sub.accessibilityIdentifier;
+    if (t.length) {
+      [out addObject:[NSString stringWithFormat:@"%@ %.0f,%.0f %.0fx%.0f%@%@", t,
+                      sub.frame.origin.x, sub.frame.origin.y, sub.frame.size.width, sub.frame.size.height,
+                      sub.hidden ? @" hidden" : @"", sub.layer.opacity < 0.05 ? @" clear" : @""]];
+      if (out.count > 12) return;
+    }
+    twab_dumpFeedTopIn(sub, depth + 1, out);
+  }
+}
+
+static void twab_dumpFeedTop(UIView *list) {
+  static int dumps;
+  if (!list.window || dumps >= 4) return;
+  for (UIView *sub in list.subviews) {
+    if (![sub isKindOfClass:UIScrollView.class]) continue;
+    dumps++;
+    UIScrollView *scroll = (UIScrollView *)sub;
+    os_log(OS_LOG_DEFAULT, "[TWAB-FeedTop] feed %.0fx%.0f offset %.0f inset top %.0f; hide recaps bar %d",
+           scroll.bounds.size.width, scroll.bounds.size.height, scroll.contentOffset.y, scroll.contentInset.top,
+           [tweakDefaults boolForKey:TWABKeyHideRecapsBar]);
+    NSArray *rows = [scroll.subviews.firstObject.subviews sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+      return a.frame.origin.y < b.frame.origin.y ? NSOrderedAscending : a.frame.origin.y > b.frame.origin.y ? NSOrderedDescending : NSOrderedSame;
+    }];
+    int n = 0;
+    for (UIView *row in rows) {
+      if (row.frame.origin.y > scroll.contentOffset.y + scroll.bounds.size.height || n++ >= 4) break;
+      NSMutableArray *inside = [NSMutableArray array];
+      twab_dumpFeedTopIn(row, 0, inside);
+      os_log(OS_LOG_DEFAULT, "[TWAB-FeedTop] row %{public}@ y %.0f h %.0f%{public}s: %{public}@",
+             row.accessibilityIdentifier.length ? row.accessibilityIdentifier : NSStringFromClass(row.class),
+             row.frame.origin.y, row.frame.size.height, row.hidden ? " hidden" : "",
+             [inside componentsJoinedByString:@" | "]);
+    }
+    return;
+  }
+}
+
 static void twab_shiftFeedRows(UIView *shelf, CGFloat height) {
   UIView *list = shelf.superview;
   while (list && ![list.accessibilityIdentifier isEqualToString:@"feed-list"]) list = list.superview;
+  static int quiet;
+  if (!list && height > 0 && quiet++ < 6)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] bar isn't inside the Live feed list (%{public}s)", shelf.window ? "on screen" : "off screen");
+  BOOL sawScroll = NO;
+  for (UIView *sub in list.subviews) if ([sub isKindOfClass:UIScrollView.class]) sawScroll = YES;
+  if (list && !sawScroll && height > 0 && quiet++ < 6)
+    os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] Live feed list has no scroller yet");
   for (UIView *sub in list.subviews) {
     if (![sub isKindOfClass:UIScrollView.class]) continue;
     UIScrollView *scroll = (UIScrollView *)sub;
@@ -2468,6 +2580,67 @@ static void twab_shiftFeedRows(UIView *shelf, CGFloat height) {
     os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] scrolled Live feed past bar space, %.0f", height);
     return;
   }
+}
+
+// The bar can still be 0 tall (not laid out yet) when it's first seen; the
+// shift then did nothing and its space stayed as a blank gap at the top of
+// Live. Try again until it has a height (up to ~3 s).
+static void twab_shiftFeedRowsWhenSized(UIView *shelf, int attempt) {
+  __weak UIView *weakShelf = shelf;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(attempt ? 0.25 * NSEC_PER_SEC : 0)), dispatch_get_main_queue(), ^{
+    UIView *s = weakShelf;
+    if (!s || ![tweakDefaults boolForKey:TWABKeyHideRecapsBar]) return;
+    if (s.bounds.size.height > 0) {
+      if (attempt) os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] bar got its height after %d tries", attempt);
+      twab_shiftFeedRows(s, s.bounds.size.height);
+    } else if (attempt < 12) {
+      twab_shiftFeedRowsWhenSized(s, attempt + 1);
+    } else {
+      os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] bar still 0 tall after 3 s%{public}s", s.window ? "" : " (off screen)");
+    }
+  });
+}
+
+// The declutter pass doesn't always meet the bar (gap came back with no
+// [TWAB-Shelf] line at all), so the Live feed also looks for it itself when
+// it appears: every 0.5 s for up to 5 s.
+static void twab_checkFeedShelf(UIView *list, int attempt) {
+  __weak UIView *weakList = list;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    UIView *l = weakList;
+    if (!l || !l.window || ![tweakDefaults boolForKey:TWABKeyHideRecapsBar]) return;
+    UIView *shelf = twab_findTestID(l, @"feed-recaps-shelf-absorb", 14);
+    if (shelf) {
+      // Keep checking for the rest of the 5 s: the shift can fail to take
+      // the first time (gap on first launch, 2026-12-13) or be undone.
+      CGFloat h = shelf.bounds.size.height;
+      UIScrollView *scroll = nil;
+      for (UIView *sub in l.subviews) if ([sub isKindOfClass:UIScrollView.class]) { scroll = (UIScrollView *)sub; break; }
+      BOOL done = h > 0 && scroll && fabs(scroll.contentInset.top + h) < 1;
+      static int logs;
+      if (!done && logs++ < 8)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] Live feed found the bar itself (%.0f tall, try %d, feed inset %.0f)",
+               h, attempt, scroll ? scroll.contentInset.top : -1);
+      // Shift the scroller we already have: walking up from the bar can miss
+      // the list right after launch ("bar isn't inside the Live feed list").
+      if (!done && h > 0 && scroll) {
+        objc_setAssociatedObject(scroll, &twab_feedTopKey, @(h), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIEdgeInsets inset = scroll.contentInset;
+        inset.top = -h;
+        scroll.contentInset = inset;
+        if (scroll.contentOffset.y < h) scroll.contentOffset = CGPointMake(scroll.contentOffset.x, h);
+        os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] scrolled Live feed past bar space, %.0f (feed check)", h);
+      } else if (!done) {
+        twab_shiftFeedRowsWhenSized(shelf, 0);
+      }
+      if (attempt < 10) twab_checkFeedShelf(l, attempt + 1);
+    } else if (attempt < 10) {
+      twab_checkFeedShelf(l, attempt + 1);
+    } else {
+      static int none;
+      if (none++ < 4) os_log(OS_LOG_DEFAULT, "[TWAB-Shelf] Live feed: no bar found in 5 s");
+    }
+  });
 }
 
 // ─── Chat text + emote scaling ──────────────────────────────────────────────
@@ -2955,11 +3128,7 @@ static void twab_rehideTrayButton(UIView *view) {
     twab_rehideTrayButton(view);
   }
   if ([testID isEqualToString:@"feed-recaps-shelf-absorb"] && [tweakDefaults boolForKey:TWABKeyHideRecapsBar]) {
-    __weak UIView *weakShelf = view;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      UIView *shelf = weakShelf;
-      if (shelf) twab_shiftFeedRows(shelf, shelf.bounds.size.height);
-    });
+    twab_shiftFeedRowsWhenSized(view, 0);
   }
   if (([testID isEqualToString:@"stage-inflow-metadata"] ||
        [testID isEqualToString:@"chat-message-region"] ||
@@ -2999,6 +3168,13 @@ static void twab_rehideTrayButton(UIView *view) {
   %orig;
   if (((UIView *)self).window) {
     twab_undoBarIfNeeded((UIView *)self);
+    if ([((UIView *)self).accessibilityIdentifier isEqualToString:@"feed-list"]) {
+      __weak UIView *weakList = (UIView *)self;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (weakList) twab_dumpFeedTop(weakList);
+      });
+      twab_checkFeedShelf((UIView *)self, 0);
+    }
     twab_rehideTrayButton((UIView *)self);
   }
 }
