@@ -4,17 +4,22 @@
     {
       "name": "Russia",
       "backup": true,
-      "addr": "N6gtASUq4cURnLBPsh9rTAqsyKfJeJYPP5vaaH16E/XOCxT+96b3rUPFn1Mf0RG0RUnALirvD0PC0e2YlXLkiJP5rxUWqYsN9GZ3HlPIoOg="
+      "addr": "AJDadxFyfLOIUTEuGCV1wlA9hnIsW4xTo5/rd6gdIdE8vnvwQrXQXSrnRluRFfqplSlCV+0aHmS3zmwthxvOzk45H33jtSh4wG3JWpi3yPg="
     },
     {
       "name": "Serbia",
       "backup": false,
-      "addr": "41iT2V+wSfLLacyt+9yDMrI7lO03qaKKuCSY/6Mk22IXi6jVLxL/HJbBdzYX/opKu66t+hAc3eIUvoxIdkX/I6uqgYlcE+6A5PLJ9gMKPRJHHda6Fv4Bqhw9hCQTm5oj"
+      "addr": "ZMKe7fRBfndmTyuqw0GKJzXkrxJbkca+Mbnu61wSQjj5Lifv+0fFWJirjAOzkesMCrHXhpJbKrdVz1oDi0XG96TtrN/8c6CDf40/dJvHnQDtRpV/f9Y3gwHU+0V+uLt5"
     },
     {
       "name": "Portugal",
       "backup": false,
-      "addr": "x7RN5SwwYuQpJkPtTqzv4TeBGdaesS8l7pOQrv22owaV01CY08ooXSf5jPe+yKuVIKQNuaheEsQrwj1H4SQQKl1Sf5zR3KbSLkuyF7Uq0ctnp/C7z4VJhBVG7H71w+gg"
+      "addr": "cK3pHl1eyedgas6q+Fx6W7FgpvW28A0uOIZ780HO6ylApZVAN/Ctbr1x9OqHr0aR0HMvC1lFVL4jfp6xNpGZ71oHe5rf8ztwQLrvU8OodoTyd1VRKZNLW7HwirHt0oZm"
+    },
+    {
+      "name": "Ukraine",
+      "backup": false,
+      "addr": "n1dENPUsrtA01zOLUPdk2X2fHHsGZXWnkJnyKX7ZJlL8uD5pcGA8m9fOEsPKK1YWCvVEV4OKGpD4WOmiMWF8oZJqd83kzO5WnHsh8G8GpQOJukbDp0k/VGvm0acr4M4s"
     }
   ]
 }
