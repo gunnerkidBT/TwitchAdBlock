@@ -5,25 +5,25 @@
       "name": "Russia",
       "backup": true,
       "max720": true,
-      "addr": "Q3R+x72//02y7e2DKcb3GHGlVKhJcciB3AjwRj02pp/NiF2M/2YG3NT6C6C0RftvtDh+DENPxSj1hutgpQpB4mjDwnqKg9qR5U9yLylTg0M="
+      "addr": "d6tVVxFWZH+2RNjkptibKsHteq/6+ziRJtQcFmtAdF7s+KmU/0IVvj1IYqCAe9EkaWHyuEvMd76/7pI4RoD5DbQPq8hhF0eS/G0ji61v8HU="
     },
     {
       "name": "Serbia",
-      "backup": false,
+      "backup": true,
       "max720": true,
-      "addr": "N6lXzqZTlG3JxbYf/tJuA9SR2DoBHMuPMs6H6v3wu23EjrlxpNHnw9ABSZni2FQNnuRRFZ45F+0xrL9VXj+p3RwjbAI4iwVPfU5FE0ciK8E0MVZ/Yw/COVANslyaSFi6"
+      "addr": "iPz92jOfMkS5xWqypKJWx03o6J3bEv2kRwZ39sxrrPLG9mb+lhB2er0JIQHsy2V3GZkKfRDLtrtbJT+pFgUBFvLPiz1g2wFSufqkqQb1k3rOaTYyjwx9ydXlwpghVYsn"
     },
     {
       "name": "Portugal",
       "backup": false,
       "max720": false,
-      "addr": "vbi8X+OqAk1Iyj8kAuwVWBjneSLNBGma6s/dbsi/g36fYYaquJkGYO9LkKi5qv1Xdn3Nct2flXxqdDYA3sLrql+QzfUXgTx7D6exE9BvDF9J1MGVpq179Kkn5sM+iAdm"
+      "addr": "5Giq9IEeIHCuDdprkAowDxLFl85pN+r51Gt57ORfArKoEeVeaMrTUbMjnmf4CyN9GFWt1Pg8rdgPSDb3LQEwb4V46gVBRQqk2Fa6UQSjfxkrGWbkDy/RXjjyuMe9nLA9"
     },
     {
       "name": "Belarus",
       "backup": false,
       "max720": false,
-      "addr": "I2jf8VEHcAxR5c4XpRGcRPF5ZILCF56RGvVE7YqVeXH4EWKpdIPbsjhOHMn4KyiQAQk/F2CYFeu0PtZHqz6lF4suLrewbc5nRTPwr/Jg0Z5Lx8ZZrSulY3OByaPazMlA"
+      "addr": "U91ult1AKnDSYNS8DmtU2XrUQnVfmu6zKL0rBVK30oGnWp+cizBDSWMa4HECV3aXMVAu14QXU7FZ+JtmOpm3DSy+Lh4ZhgYJcrcQOndwIUmTtevdPfH6r5llals9fDtO"
     }
   ]
 }
