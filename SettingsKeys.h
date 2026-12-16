@@ -47,6 +47,7 @@ extern NSString *const TWABKeyEmoteStorageMB;
 // messages of users who were timed out / banned (CLEARCHAT), and shows a
 // system line saying what happened instead. Default NO.
 extern NSString *const TWABKeyKeepDeletedMessages;
+extern NSString *const TWABKeyRemoveChatDelay;
 // BOOL - when YES, the Live page's "From channels you follow" bar of clips /
 // recaps (GraphQL op AnnouncementsRecapsBar) is emptied so it isn't shown.
 extern NSString *const TWABKeyHideRecapsBar;
@@ -87,6 +88,9 @@ extern NSString *const TWABKeyHideClipButton;
 extern NSString *const TWABKeyAutoClaimPoints;
 // NSString (comma-separated) - channels that skip the ad-block proxy.
 extern NSString *const TWABKeyProxyWhitelist;
+// What goes through the ad block proxy: 0 streams (default), 1 + Twitch's integrity check and
+// passport.twitch.tv, 2 all Twitch data. Modelled on TTV LOL PRO's Passport levels.
+// Fetch live stream tokens logged out (no Authorization / Client-Integrity), like TTV LOL PRO's anonymous mode.
 // NSInteger — emote size preset: 0 = Default (1.0x), 1 = Large (1.15x), 2 = Extra Large (1.3x).
 extern NSString *const TWABKeyChatEmoteScale;
 // NSInteger — text size preset: 0 = Default (1.0x), 1 = Large (1.15x), 2 = Extra Large (1.3x).
@@ -135,6 +139,9 @@ NSArray<NSString *> *twab_defaultProxyNames(void);
 // (e.g. Russia, where Twitch caps quality at 720p). Empty with Custom Proxy
 // on. Choosing one by country still uses it.
 NSSet<NSString *> *twab_backupOnlyProxyAddresses(void);
+// Default servers where Twitch caps live quality at 720p ("720p" flag in
+// proxies.json), shown as "up to 720p" in the country menu.
+NSSet<NSString *> *twab_max720ProxyAddresses(void);
 
 // The built-in proxy address the user picked, or nil for Automatic (or when
 // Custom Proxy is on, where the preference doesn't apply).

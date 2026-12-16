@@ -6,7 +6,8 @@
 // - Every install has its own fixed random number, so users are spread
 //   evenly over the healthy proxies of similar speed. Clearly slower ones
 //   are only used when the faster ones are down.
-// - The pick sticks until that proxy fails, so one stream stays on one proxy.
+// - The pick sticks until that proxy fails, so one stream stays on one proxy;
+//   when a stream opens, a proxy that has become clearly slower is dropped.
 // - A proxy whose request fails is benched for a while (longer each time it
 //   keeps failing) and the next pick uses another one.
 
@@ -19,6 +20,11 @@ void twab_proxyPoolReportResult(NSString *address, NSError *error);
 
 // Starts the background checks. Safe to call more than once.
 void twab_proxyPoolStart(void);
+
+// A stream is starting (its token is about to be fetched): if the current
+// proxy has become clearly slower than the fastest healthy one, drop it so
+// this stream's requests move to a faster one. Never switches mid-stream.
+void twab_proxyPoolStreamOpening(NSArray<NSString *> *addresses);
 
 // Forgets the current pick, so the next request chooses afresh (after the
 // user changes their preferred proxy).

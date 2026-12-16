@@ -485,11 +485,19 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
 // player sessions at launch, so turning it on takes a restart).
 static NSURLSessionConfiguration *twab_unmuteConfig(NSURLSessionConfiguration *configuration) {
     if (!configuration || configuration.identifier.length) return configuration;  // background sessions can't
-    if (![tweakDefaults boolForKey:TWABKeyUnmuteVODs] && !twab_vodRebuildOn()) return configuration;
+    // TWABGqlProtocol (TWABGqlProtocol.m): Twitch data requests that skip our
+    // session hooks (the Home feed's first page) get their stream tokens via
+    // the proxy. It checks the proxy settings itself on every request.
+    BOOL vodOn = [tweakDefaults boolForKey:TWABKeyUnmuteVODs] || twab_vodRebuildOn();
+    Class gql = [tweakDefaults boolForKey:TWABKeyAdBlockEnabled] ? NSClassFromString(@"TWABGqlProtocol") : nil;
+    NSMutableArray *ours = [NSMutableArray array];
+    if (vodOn) [ours addObject:TWABUnmuteProtocol.class];
+    if (gql) [ours addObject:gql];
     NSArray *classes = configuration.protocolClasses ?: @[];
-    if ([classes containsObject:TWABUnmuteProtocol.class]) return configuration;
+    [ours removeObjectsInArray:classes];
+    if (!ours.count) return configuration;
     NSURLSessionConfiguration *copy = [configuration copy];
-    copy.protocolClasses = [@[TWABUnmuteProtocol.class] arrayByAddingObjectsFromArray:classes];
+    copy.protocolClasses = [ours arrayByAddingObjectsFromArray:classes];
     return copy;
 }
 

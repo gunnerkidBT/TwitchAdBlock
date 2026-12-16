@@ -19,6 +19,7 @@ NSString *const TWABKeyHidePickerButton          = @"TWHidePickerButton";
 NSString *const TWABKeyPickerStillEmotes         = @"TWPickerStillEmotes";
 NSString *const TWABKeyEmoteStorageMB            = @"TWEmoteStorageMB";
 NSString *const TWABKeyKeepDeletedMessages       = @"TWKeepDeletedMessages";
+NSString *const TWABKeyRemoveChatDelay           = @"TWRemoveChatDelay";
 NSString *const TWABKeyHideRecapsBar             = @"TWHideRecapsBar";
 NSString *const TWABKeyHideCreateTab             = @"TWHideCreateTab";
 NSString *const TWABKeyHideLeaderboard           = @"TWHideLeaderboard";
@@ -73,6 +74,14 @@ NSSet<NSString *> *twab_backupOnlyProxyAddresses(void) {
     NSMutableSet *set = [NSMutableSet set];
     for (NSDictionary *e in twab_defaultProxyEntries())
         if ([e[@"backup"] boolValue]) [set addObject:e[@"addr"]];
+    return set;
+}
+
+NSSet<NSString *> *twab_max720ProxyAddresses(void) {
+    if ([tweakDefaults boolForKey:TWABKeyAdBlockCustomProxyEnabled]) return [NSSet set];
+    NSMutableSet *set = [NSMutableSet set];
+    for (NSDictionary *e in twab_defaultProxyEntries())
+        if ([e[@"max720"] boolValue]) [set addObject:e[@"addr"]];
     return set;
 }
 

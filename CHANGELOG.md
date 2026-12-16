@@ -5,6 +5,44 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.35 — December 16, 2026
+
+**New Belarus server with full quality.** The built-in servers are now
+Portugal and Belarus (both up to 1080p), with Russia and Serbia kept as
+backups. This already reached your app through the server list.
+
+**Server menu shows which servers are capped at 720p.** Twitch only
+offers up to 720p through some servers (Russia and Serbia); they're now
+marked "up to 720p" in the country menu.
+
+**Faster server picked when you open a stream.** The app could stay on
+a server that had become much slower than the others (for example one it
+picked before it had finished checking them all). It now moves to a
+faster one when you open a stream, never in the middle of one.
+
+**Chat keeps up with the stream.** Channels without a chat delay now
+show messages as soon as they arrive. Some streamers turn on a chat delay
+(2–6 seconds) so their mods can remove messages before viewers see them;
+that's kept unless you turn on the new **Remove Chat Delay** setting
+(Chat → Messages).
+
+**Emote Size and Chat Text Size apply after a restart.** Changing them
+while chat was open could leave some lines with small emotes and cut-off
+names. The settings now say to restart Twitch after changing them.
+
+**Fewer ways for Twitch to see your real country.** With the proxy on,
+Twitch's app check, its sign-in session and the video player's own
+reports back to Twitch now go through the proxy too, not just the stream.
+
+**Home feed previews go through the proxy.** The feed fetched its stream
+previews straight from your own connection, so Twitch still saw your real
+country and put ads in them even with the proxy on. They now go through the
+proxy like every other stream.
+
+**Fewer wasted checks after proxy logins change.** When the built-in
+servers get new passwords, the app stops re-testing the old ones in the
+background.
+
 ## v0.1.34 — December 14, 2026
 
 **Emote picker loads much faster on far-away connections.** When 7TV is

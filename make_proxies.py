@@ -10,9 +10,10 @@ Servers come from proxies.local.txt (never committed), one per line:
 
     Portugal | user:pass@1.2.3.4:8000
     Serbia   | user:pass@5.6.7.8:8000
-    Russia   | user:pass@9.10.11.12:8000 | backup
+    Russia   | user:pass@9.10.11.12:8000 | backup | 720p
 
 "backup" servers are only used on Automatic when every other one is down.
+"720p" shows "up to 720p" next to the server (Twitch caps quality there).
 Lines starting with # are ignored.
 
 Addresses are encrypted (AES-256-CBC + HMAC-SHA256). The key lives in
@@ -122,14 +123,18 @@ def build():
             continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 2 or not parts[0]:
-            sys.exit(f"Line {n}: expected 'Name | user:pass@host:port [| backup]'")
+            sys.exit(f"Line {n}: expected 'Name | user:pass@host:port [| backup] [| 720p]'")
         name, addr = parts[0], parts[1]
         if not ADDR.match(addr):
             sys.exit(f"Line {n}: '{name}' address doesn't look like user:pass@host:port")
         if not name.isascii() or '"' in name or "\\" in name:
             sys.exit(f"Line {n}: keep server names to plain letters")
-        backup = len(parts) > 2 and parts[2].lower() == "backup"
-        proxies.append({"name": name, "backup": backup, "addr": encrypt(addr, enc, mac)})
+        flags = {f.lower() for f in parts[2:]}
+        unknown = flags - {"backup", "720p"}
+        if unknown:
+            sys.exit(f"Line {n}: unknown flag(s) {', '.join(sorted(unknown))} (use backup and/or 720p)")
+        backup, max720 = "backup" in flags, "720p" in flags
+        proxies.append({"name": name, "backup": backup, "max720": max720, "addr": encrypt(addr, enc, mac)})
     if not proxies:
         sys.exit("No servers in proxies.local.txt")
     if all(p["backup"] for p in proxies):
@@ -137,7 +142,7 @@ def build():
     data = {"v": 2, "proxies": proxies}
     OUT.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     write_secrets(pieces, json.dumps(data, separators=(",", ":")))
-    print("Servers: " + ", ".join(p["name"] + (" (backup)" if p["backup"] else "") for p in proxies))
+    print("Servers: " + ", ".join(p["name"] + (" (backup)" if p["backup"] else "") + (" (720p)" if p["max720"] else "") for p in proxies))
     print(f"Wrote {OUT.name} (commit and push; apps update on next launch)")
     print(f"Wrote {SECRETS.name} (not committed; rebuild the app to update its built-in list)")
 
@@ -155,7 +160,7 @@ def show():
     enc, mac = keys(load_pieces())
     for p in data["proxies"]:
         host = decrypt(p["addr"], enc, mac).split("@")[-1]
-        print(f"{p['name']:<12} {host}{'  (backup)' if p.get('backup') else ''}")
+        print(f"{p['name']:<12} {host}{'  (backup)' if p.get('backup') else ''}{'  (720p)' if p.get('max720') else ''}")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@
 #import <ImageIO/ImageIO.h>
 #import <os/log.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <unistd.h>
 #import <stdatomic.h>
 #import "SettingsKeys.h"
@@ -54,6 +55,7 @@
 // the consolidated __NSURLSessionLocal hook below.
 extern BOOL twab_isAdHost(NSString *host);
 extern NSURLRequest *twab_trackingBlockedRequest(NSURLRequest *request);
+extern NSURLRequest *twab_markHookedGql(NSURLRequest *request);  // TWABGqlProtocol.m
 extern void twab_streamRewindPrefetch(NSURLRequest *request);
 extern void twab_recoveryObserveRequest(NSURLRequest *request);
 extern void twab_emoteCardOpening(NSURLRequest *request);
@@ -191,15 +193,9 @@ static void twab_logPlaylistToken(NSURL *url) {
            [url.path containsString:@"/vod/"] ? "VOD" : "live");
 }
 
+BOOL twab_gqlNeedsProxyForTokens(NSData *body);  // TWABGqlProtocol.m
 static BOOL twab_isAccessTokenRequest(NSURLRequest *request) {
-    NSData *body = request.HTTPBody;
-    if (!body.length) return NO;
-    for (NSString *name in @[@"PlaybackAccessToken", @"StreamAccessToken", @"VodAccessToken"]) {
-        NSData *needle = [name dataUsingEncoding:NSUTF8StringEncoding];
-        if ([body rangeOfData:needle options:0 range:NSMakeRange(0, body.length)].location != NSNotFound)
-            return YES;
-    }
-    return NO;
+    return twab_gqlNeedsProxyForTokens(request.HTTPBody);
 }
 static void twab_registerEmote(NSString *word, NSString *provider,
                                NSString *realId, NSString *room,
@@ -1256,6 +1252,7 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
 
 %hook __NSURLSessionLocal
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+    request = twab_markHookedGql(request);  // TWABGqlProtocol leaves it to us
     // Recursion guard: when the proxy-routing fallback below creates a
     // task on a foreign proxy-configured session, that session's
     // dataTaskWithRequest: call re-enters this hook. The guard makes the
@@ -1348,9 +1345,34 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
     BOOL proxyEnabled = adBlockOn && [tweakDefaults boolForKey:TWABKeyAdBlockProxyEnabled];
     NSArray<NSString *> *proxyAddrs = proxyEnabled ? twab_effectiveProxyAddresses() : @[];
     BOOL isMasterPlaylist = twab_isMasterPlaylistHost(request.URL.host);
-    // Other API requests go direct, so content settings follow the viewer.
-    BOOL isGql = [request.URL.host isEqualToString:@"gql.twitch.tv"] &&
-                 twab_isAccessTokenRequest(request);
+    // Through the proxy: stream tokens (and any query that hands them out),
+    // Twitch's integrity check (gql.twitch.tv/integrity) and passport.twitch.tv,
+    // which can tell Twitch the real country. Other API requests go direct, so
+    // content settings follow the viewer.
+    BOOL isGql = NO;
+    NSString *apiHost = request.URL.host;
+    BOOL isTwitchApi = [apiHost isEqualToString:@"gql.twitch.tv"] || [apiHost isEqualToString:@"passport.twitch.tv"];
+    if (adBlockOn && isTwitchApi) {
+        BOOL isIntegrity = [apiHost isEqualToString:@"passport.twitch.tv"] ||
+                           [request.URL.path hasPrefix:@"/integrity"];
+        BOOL isToken = [apiHost isEqualToString:@"gql.twitch.tv"] && twab_isAccessTokenRequest(request);
+        // Opening a stream (the player's own token, not a feed preview): the
+        // moment to leave a proxy that has become clearly slower.
+        if (isToken && proxyEnabled) {
+            NSData *b = request.HTTPBody;
+            NSRange all = NSMakeRange(0, b.length);
+            if ([b rangeOfData:[@"PlaybackAccessToken" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:all].location != NSNotFound ||
+                [b rangeOfData:[@"StreamAccessToken" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:all].location != NSNotFound)
+                twab_proxyPoolStreamOpening(twab_effectiveProxyAddresses());
+        }
+        isGql = isToken || isIntegrity;
+        if (isIntegrity) {
+            static int integrityLogs;
+            if (integrityLogs++ < 10)
+                os_log(OS_LOG_DEFAULT, "[TWAB-Proxy] integrity request %{public}@%{public}@: %{public}s",
+                       apiHost, request.URL.path ?: @"", isGql && proxyEnabled ? "via proxy" : "direct");
+        }
+    }
     if ([request.URL.host isEqualToString:@"gql.twitch.tv"] && request.HTTPBody.length) {
         NSData *b = request.HTTPBody;
         BOOL mentionsToken = [b rangeOfData:[@"ccessToken" dataUsingEncoding:NSUTF8StringEncoding] options:0
@@ -1378,6 +1400,22 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
             [request.URL.host containsString:@"video-weaver"];
     }
 
+    // The video player's own calls home: its stats report and the service it
+    // contacts right before playback. Both reach Twitch from the real address
+    // otherwise (t7 host log, 2026-12-14).
+    BOOL isPlayerMeta = NO;
+    if (adBlockOn) {
+        NSString *h = request.URL.host.lowercaseString;
+        isPlayerMeta = [h isEqualToString:@"player.stats.live-video.net"] ||
+                       [h isEqualToString:@"global.poe.live-video.net"];
+        if (isPlayerMeta && proxyEnabled) {
+            static int metaLogs;
+            if (metaLogs++ < 6)
+                os_log(OS_LOG_DEFAULT, "[TWAB-Proxy] player request %{public}@ %{public}@: via proxy", h,
+                       request.HTTPMethod ?: @"GET");
+        }
+    }
+    isGql = isGql || isPlayerMeta;
     // Route ad-related requests through the proxy.
     if ((isMasterPlaylist || isGql || isPlaylistOrWeaver) && proxyAddrs.count && !twab_isExternalPlayback()) {
         if (isMasterPlaylist) {
@@ -1885,8 +1923,37 @@ static NSString *twab_filterHermesNotification(NSString *frame) {
 // Shared by the native chat socket (NSURLSessionWebSocketTask) and the React
 // Native chat socket (SocketRocket, Twitch 31.x+). `path` is only for a
 // one-time log naming which chat implementation is live.
+// How late chat messages reach the phone: now minus the server's
+// tmi-sent-ts, averaged per 25 messages. Separates network lag from any
+// hold-up inside the app.
+static void twab_logChatArrival(NSString *s) {
+    if (s.length < 20 || [s characterAtIndex:0] != '@') return;
+    if ([s rangeOfString:@" PRIVMSG #"].location == NSNotFound) return;
+    static double sum, worst;
+    static int n, rounds;
+    if (rounds >= 12) return;
+    double now = [NSDate date].timeIntervalSince1970 * 1000.0;
+    for (NSString *line in [s componentsSeparatedByString:@"\r\n"]) {
+        if ([line rangeOfString:@" PRIVMSG #"].location == NSNotFound) continue;
+        NSRange sp = [line rangeOfString:@" "];
+        if (sp.location == NSNotFound) continue;
+        NSString *ts = twab_extractTag([line substringToIndex:sp.location], @"tmi-sent-ts");
+        if (!ts.length) continue;
+        double lag = now - ts.doubleValue;
+        @synchronized ([NSDate class]) {
+            sum += lag; if (lag > worst) worst = lag;
+            if (++n >= 25) {
+                os_log(OS_LOG_DEFAULT, "[TWAB-ChatDelay] messages reach the phone %.0f ms after Twitch sent them (avg of %d, worst %.0f)",
+                       sum / n, n, worst);
+                sum = 0; worst = 0; n = 0; rounds++;
+            }
+        }
+    }
+}
+
 static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
     twab_pointsCheckFrame(s);
+    twab_logChatArrival(s);
     BOOL emotes = [tweakDefaults boolForKey:TWABKeyEmotesEnabled];
     BOOL keepDeleted = [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages];
     static int lastState = -1;
@@ -2463,8 +2530,10 @@ static NSArray *twab_hookTokenizerChar(id self, SEL _cmd, NSString *message,
                                                gifRanges, bitsConfig, options, currentUser);
     if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return tokens;
     NSArray *result = twab_markWideEmotes(twab_injectEmoteTokens(tokens));
-    os_log(OS_LOG_DEFAULT, "[TWAB-Chat] tokenizerChar msg=\"%{public}@\" in=%lu out=%lu",
-           message, (unsigned long)tokens.count, (unsigned long)result.count);
+    static _Atomic int logsChar;  // no chat text in logs: length only
+    if (atomic_fetch_add(&logsChar, 1) < 20)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Chat] tokenizerChar message of %lu chars: tokens in=%lu out=%lu",
+               (unsigned long)message.length, (unsigned long)tokens.count, (unsigned long)result.count);
     return result;
 }
 
@@ -2476,8 +2545,10 @@ static NSArray *twab_hookTokenizerUtf(id self, SEL _cmd, NSString *message,
                                               gifRanges, bitsConfig, options, currentUser);
     if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return tokens;
     NSArray *result = twab_markWideEmotes(twab_injectEmoteTokens(tokens));
-    os_log(OS_LOG_DEFAULT, "[TWAB-Chat] tokenizerUtf msg=\"%{public}@\" in=%lu out=%lu",
-           message, (unsigned long)tokens.count, (unsigned long)result.count);
+    static _Atomic int logsUtf;  // no chat text in logs: length only
+    if (atomic_fetch_add(&logsUtf, 1) < 20)
+        os_log(OS_LOG_DEFAULT, "[TWAB-Chat] tokenizerUtf message of %lu chars: tokens in=%lu out=%lu",
+               (unsigned long)message.length, (unsigned long)tokens.count, (unsigned long)result.count);
     return result;
 }
 

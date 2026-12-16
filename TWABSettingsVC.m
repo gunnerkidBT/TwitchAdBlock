@@ -1,6 +1,7 @@
 #import "TWABCacheTrim.h"
 #import "TWABSettingsVC.h"
 #import <objc/runtime.h>
+#import <os/log.h>
 #import "Config.h"
 #import "SettingsKeys.h"
 #import "ChannelPoints.h"
@@ -73,6 +74,16 @@ extern NSUserDefaults *tweakDefaults;
 extern void twab_reloadEmotes(void);
 
 #define LOC(x, d) (tweakBundle ? [tweakBundle localizedStringForKey:x value:d table:nil] : (d))
+
+// Grey note after a default server in the country menu.
+static NSString *twab_defaultProxyNote(NSString *address) {
+    BOOL backup = [twab_backupOnlyProxyAddresses() containsObject:address];
+    BOOL max720 = [twab_max720ProxyAddresses() containsObject:address];
+    if (backup && max720) return LOC(@"settings.proxy.backup720", @" · backup, up to 720p");
+    if (backup) return LOC(@"settings.proxy.backup", @" · backup");
+    if (max720) return LOC(@"settings.proxy.max720", @" · up to 720p");
+    return @"";
+}
 
 @interface TWABSettingsVC () <UIDocumentPickerDelegate>
 @property (nonatomic, assign) BOOL adblockEnabled;
@@ -319,7 +330,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
-                     @{@"s": @2, @"rows": @[@4, @2], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")}];
         case TWABPagePlayback:
             return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1], @"title": none}];
@@ -581,6 +592,14 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                          action:@selector(pickerStillEmotesSwitchChanged:)
                                      identifier:@"PickerStillEmotesSwitch"];
             if (indexPath.row == 6) return [self emoteStorageCell];
+            if (indexPath.row == 8)
+                return [self switchCellWithTitle:LOC(@"settings.removechatdelay.title",
+                                                     @"Remove Chat Delay")
+                                        subtitle:LOC(@"settings.removechatdelay.desc",
+                                                     @"Some streamers turn on a chat delay (2–6 seconds) so their mods can remove a message before viewers see it. That delay is kept by default. Turn this on to show messages the moment they arrive; you may see messages that mods remove a moment later. Channels with no delay always show chat right away. Applies when you next open a channel.")
+                                             on:[tweakDefaults boolForKey:TWABKeyRemoveChatDelay]
+                                         action:@selector(removeChatDelaySwitchChanged:)
+                                     identifier:@"RemoveChatDelaySwitch"];
         {
             NSString *desc = LOC(@"settings.emotes.reload.desc", @"Clear saved emotes and their images and download them again. Use it if emotes look wrong or are missing.");
             unsigned long long bytes = twab_emoteImageCacheBytes();
@@ -904,7 +923,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         if (indexPath.row == 3) { [self stepScaleForKey:TWABKeyChatEmoteScale]; return; }
         if (indexPath.row == 4) { [self stepScaleForKey:TWABKeyChatTextScale]; return; }
     }
-    if (indexPath.section == 2 && indexPath.row == [self chatRowCount] - 1) {
+    if (indexPath.section == 2 && indexPath.row == 7) {
         [self reloadEmotesTapped:[tableView cellForRowAtIndexPath:shownPath]];
         return;
     }
@@ -1276,7 +1295,6 @@ static BOOL twab_hasDeferredMenus(void) {
     automatic.state = chosen.length ? UIMenuElementStateOff : UIMenuElementStateOn;
 
     NSMutableArray<UIMenuElement *> *countries = [NSMutableArray array];
-    NSSet *backups = twab_backupOnlyProxyAddresses();
     for (NSUInteger i = 0; i < names.count && i < addresses.count; i++) {
         NSString *name = names[i];
         NSDictionary *info = twab_proxyPoolInfo(addresses[i]);
@@ -1292,8 +1310,7 @@ static BOOL twab_hasDeferredMenus(void) {
             state = [NSString stringWithFormat:@"%.0f ms", [info[@"latencyMs"] doubleValue]];
             symbol = @"globe";
         }
-        if ([backups containsObject:addresses[i]])
-            state = [state stringByAppendingString:LOC(@"settings.proxy.backup720", @" · backup, up to 720p")];
+        state = [state stringByAppendingString:twab_defaultProxyNote(addresses[i])];
         UIAction *a = [UIAction actionWithTitle:name
                                           image:[UIImage systemImageNamed:symbol]
                                      identifier:nil
@@ -1362,8 +1379,7 @@ static BOOL twab_hasDeferredMenus(void) {
             state = LOC(@"settings.proxy.status.offline.plain", @"Offline");
         else state = [NSString stringWithFormat:@"%.0f ms", [info[@"latencyMs"] doubleValue]];
         NSString *title = [NSString stringWithFormat:@"%@ · %@", name, state];
-        if ([twab_backupOnlyProxyAddresses() containsObject:addresses[i]])
-            title = [title stringByAppendingString:LOC(@"settings.proxy.backup720", @" · backup, up to 720p")];
+        title = [title stringByAppendingString:twab_defaultProxyNote(addresses[i])];
         if ([chosen isEqualToString:name]) title = [@"✓  " stringByAppendingString:title];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *_) { choose(name); }]];
@@ -1700,8 +1716,9 @@ static BOOL twab_hasDeferredMenus(void) {
 // Chat rows: auto-claim, 3rd-party emotes, keep deleted messages, emote
 // size, text size, still emotes in the picker, emote storage, reload emotes
 // (always last).
+// Last row (8) is Remove Chat Delay; Reload Emotes stays at row 7.
 - (NSInteger)chatRowCount {
-    return 8;
+    return 9;
 }
 
 static NSString *twab_storageTitle(NSInteger mb) {
@@ -1810,6 +1827,10 @@ static NSString *twab_storageTitle(NSInteger mb) {
 
 - (void)keepDeletedSwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyKeepDeletedMessages];
+}
+
+- (void)removeChatDelaySwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyRemoveChatDelay];
 }
 
 - (void)pickerStillEmotesSwitchChanged:(UISwitch *)sw {
@@ -2063,13 +2084,13 @@ static NSInteger twab_scaleOptionCount(NSString *key) {
 
 - (UITableViewCell *)emoteSizeCell {
     return [self scaleMenuCellWithTitle:LOC(@"settings.emotesize.title", @"Emote Size")
-                               subtitle:LOC(@"settings.emotesize.desc", @"How big emotes are in chat.")
+                               subtitle:LOC(@"settings.emotesize.desc", @"How big emotes are in chat. Restart Twitch after changing it.")
                                     key:TWABKeyChatEmoteScale identifier:@"EmoteSizeCell"];
 }
 
 - (UITableViewCell *)textSizeCell {
     return [self scaleMenuCellWithTitle:LOC(@"settings.textsize.title", @"Chat Text Size")
-                               subtitle:LOC(@"settings.textsize.desc", @"How big chat messages are.")
+                               subtitle:LOC(@"settings.textsize.desc", @"How big chat messages are. Restart Twitch after changing it.")
                                     key:TWABKeyChatTextScale identifier:@"TextSizeCell"];
 }
 
@@ -2093,7 +2114,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyPickerStillEmotes, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

@@ -81,6 +81,8 @@ static BOOL twab_isVodStorageURL(NSURL *url) {
 // The request rewritten so it fails at once (unsupported scheme), or nil when
 // it isn't a tracking request or Block Tracking is off. Callers expect a task
 // back, so tracking requests are failed rather than refused with nil.
+NSURLRequest *twab_markHookedGql(NSURLRequest *request);  // TWABGqlProtocol.m
+
 NSURL *twab_trackingBlockedURL(NSURL *url) {
   if (!url.host || ![tweakDefaults boolForKey:TWABKeyBlockTracking] || !twab_isTrackingHost(url.host) ||
       twab_isVodStorageURL(url))
@@ -753,8 +755,48 @@ static NSData *twab_rewriteDJBytes(NSData *data, NSURLRequest *request) {
   return [out dataUsingEncoding:NSUTF8StringEncoding] ?: data;
 }
 
+// Chat delay: Twitch's chat holds each message for chatSettings.chatDelayMs
+// (ChatDelay query) before showing it. A number there is the streamer's own
+// Chat Delay setting (2, 4 or 6 s: it gives mods time to remove a message
+// before viewers see it), so it's kept unless Remove Chat Delay is on. A
+// channel that reports no delay (null) gets 0 so the app adds no hold-up of
+// its own.
+static NSData *twab_rewriteChatDelayBytes(NSData *data, NSURLRequest *request) {
+  if (data.length < 20 || ![request.URL.host isEqualToString:@"gql.twitch.tv"]) return data;
+  NSData *needle = [@"\"chatDelayMs\"" dataUsingEncoding:NSUTF8StringEncoding];
+  if ([data rangeOfData:needle options:0 range:NSMakeRange(0, data.length)].location == NSNotFound) return data;
+  NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  if (!s) return data;
+  static NSRegularExpression *re;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"(\"chatDelayMs\"\\s*:\\s*)(\\d+|null)" options:0 error:nil];
+  });
+  BOOL removeAll = [tweakDefaults boolForKey:TWABKeyRemoveChatDelay];
+  NSMutableString *out = s.mutableCopy;
+  NSMutableArray<NSString *> *seen = [NSMutableArray array];
+  BOOL changed = NO;
+  NSArray<NSTextCheckingResult *> *matches = [re matchesInString:s options:0 range:NSMakeRange(0, s.length)];
+  for (NSTextCheckingResult *m in matches.reverseObjectEnumerator) {
+    NSString *value = [s substringWithRange:[m rangeAtIndex:2]];
+    [seen insertObject:value atIndex:0];
+    if ([value isEqualToString:@"0"] || (!removeAll && ![value isEqualToString:@"null"])) continue;
+    [out replaceCharactersInRange:[m rangeAtIndex:2] withString:@"0"];
+    changed = YES;
+  }
+  static int logged;
+  if (seen.count && logged++ < 20) {
+    NSString *joined = [seen componentsJoinedByString:@","];
+    BOOL streamerSet = !changed && ![joined isEqualToString:@"0"];
+    os_log(OS_LOG_DEFAULT, "[TWAB-ChatDelay] channel chat delay was %{public}@ ms: %{public}s", joined,
+           changed ? "set to 0" : streamerSet ? "kept (streamer's setting; Remove Chat Delay is off)" : "none");
+  }
+  return changed ? ([out dataUsingEncoding:NSUTF8StringEncoding] ?: data) : data;
+}
+
 static NSData *twab_rewriteWatchLimitBytes(NSData *data, NSURLRequest *request, NSString *via) {
   data = twab_rewriteDJBytes(data, request);
+  data = twab_rewriteChatDelayBytes(data, request);
   if (data.length < 20 || ![tweakDefaults boolForKey:TWABKeyAdBlockEnabled] ||
       ![tweakDefaults boolForKey:TWABKeyDisableWatchLimit]) return data;
   if ([data rangeOfData:[@"atchSeconds\"" dataUsingEncoding:NSUTF8StringEncoding]
@@ -1842,6 +1884,7 @@ extern NSURL *twab_realEmoteURL(NSURL *url);
 %hook __NSURLSessionLocal
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request
                             completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+  request = twab_markHookedGql(request);  // TWABGqlProtocol.m
   NSURLRequest *untracked = twab_trackingBlockedRequest(request);
   if (untracked) return %orig(untracked, completionHandler);
   // Our 3rd-party emote IDs only exist on their real CDNs.
@@ -2646,16 +2689,28 @@ static void twab_checkFeedShelf(UIView *list, int attempt) {
 // ─── Chat text + emote scaling ──────────────────────────────────────────────
 static BOOL twab_isInsideChatMessageList(UIView *view);
 static CGFloat twab_chatTextScale(void);
+// Both sizes are read once per launch. React Native keeps the measured size
+// of chat lines it has already laid out (same text = same cached size), so a
+// change mid-session gave lines measured at the old size drawn at the new
+// one: small emotes and names cut off (#34). Settings says to restart.
 static CGFloat twab_chatTextScale(void) {
-  NSInteger idx = [tweakDefaults integerForKey:TWABKeyChatTextScale];
-  if (idx == 1) return 1.25;
-  if (idx == 2) return 1.5;
-  return 1.0;
+  static CGFloat scale;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSInteger idx = [tweakDefaults integerForKey:TWABKeyChatTextScale];
+    scale = idx == 1 ? 1.25 : idx == 2 ? 1.5 : 1.0;
+  });
+  return scale;
 }
 
 static CGFloat twab_emoteScale(void) {
   // Extra Large (2) was removed from Emote Size; a saved 2 counts as Large.
-  return [tweakDefaults integerForKey:TWABKeyChatEmoteScale] >= 1 ? 1.25 : 1.0;
+  static CGFloat scale;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    scale = [tweakDefaults integerForKey:TWABKeyChatEmoteScale] >= 1 ? 1.25 : 1.0;
+  });
+  return scale;
 }
 
 // Hook RCTFont to scale font size directly for chat text. We modify the `size`
@@ -4555,7 +4610,10 @@ static void twab_noteEmoteTap(UIWindow *window, UIEvent *event) {
                 if (t.phase != UITouchPhaseBegan) continue;
                 if (![t.view isDescendantOfView:bar] && !CGRectContainsPoint(area, [t locationInView:window])) continue;
                 twab_userPickedTab = YES;
-                os_log(OS_LOG_DEFAULT, "[TWAB-Launch] tab bar touched, leaving the tab alone");
+                CGPoint p = [t locationInView:window];
+                os_log(OS_LOG_DEFAULT, "[TWAB-Launch] tab bar touched, leaving the tab alone (touch at %.0f,%.0f, bar y=%.0f-%.0f, on %{public}s)",
+                       p.x, p.y, CGRectGetMinY(area) + 24, CGRectGetMaxY(area) - 24,
+                       [t.view isDescendantOfView:bar] ? "the bar" : "the space above it");
                 break;
             }
         }
@@ -4612,7 +4670,19 @@ static BOOL twab_applyHomeSubTab(id self, NSString *when) {
     static BOOL userSwiped = NO;
     static int applied = 0;
     if (userSwiped || applied >= 3) return YES;
-    if (applied && twab_launchTouched) return YES;
+    if (applied && twab_launchTouched) {
+        // Log once if the page went back after a touch stopped us (#34).
+        static BOOL logged;
+        UIScrollView *sv0 = twab_findPagedScrollView(((UIViewController *)self).view);
+        CGFloat w0 = sv0.bounds.size.width;
+        NSInteger want = [tweakDefaults integerForKey:TWABKeyLaunchSubTab];
+        if (!logged && w0 > 0 && fabs(sv0.contentOffset.x - w0 * (CGFloat)want) >= 1.0) {
+            logged = YES;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Launch] homeSubTab back on page %.0f at %{public}@, not switching again: the screen was touched",
+                   sv0.contentOffset.x / w0, when);
+        }
+        return YES;
+    }
     if (![tweakDefaults objectForKey:TWABKeyLaunchSubTab]) return YES;
     if ([tweakDefaults integerForKey:TWABKeyLaunchTab] != 0) return YES;
     NSInteger sub = [tweakDefaults integerForKey:TWABKeyLaunchSubTab];

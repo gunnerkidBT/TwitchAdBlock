@@ -19,6 +19,7 @@ static const double kUnknownLatency        = 0.4;   // before the first check
 @property (nonatomic, assign) double latency;        // seconds, last good check
 @property (nonatomic, assign) NSUInteger failures;   // consecutive request failures
 @property (nonatomic, strong) NSDate *benchedUntil;
+@property (nonatomic, assign) BOOL recheckPending;   // one 30 s re-check at a time
 @end
 @implementation TWABProxyState
 @end
@@ -31,6 +32,7 @@ static dispatch_queue_t twab_poolQueue(void) {
 }
 
 // Only touched on twab_poolQueue.
+static BOOL twab_poolWanted(void);
 static NSMutableDictionary<NSString *, TWABProxyState *> *twab_states;
 static NSString *twab_current;
 
@@ -158,6 +160,34 @@ NSString *twab_proxyPoolPick(NSArray<NSString *> *addresses) {
     return pick;
 }
 
+void twab_proxyPoolStreamOpening(NSArray<NSString *> *addresses) {
+    if (addresses.count < 2 || twab_preferredProxyAddress()) return;
+    NSSet<NSString *> *backups = twab_backupOnlyProxyAddresses();
+    dispatch_sync(twab_poolQueue(), ^{
+        if (!twab_current || ![addresses containsObject:twab_current]) return;
+        TWABProxyState *cur = twab_stateFor(twab_current);
+        if (!cur.up.boolValue || cur.latency <= 0) return;
+        // The fastest healthy, checked proxy (backups only count when the
+        // current one is a backup too).
+        BOOL curIsBackup = [backups containsObject:twab_current];
+        double fastest = DBL_MAX;
+        NSString *fastestAddr = nil;
+        for (NSString *a in addresses) {
+            if (!curIsBackup && [backups containsObject:a]) continue;
+            TWABProxyState *s = twab_stateFor(a);
+            if (twab_isBenched(s) || !s.up.boolValue || s.latency <= 0) continue;
+            if (s.latency < fastest) { fastest = s.latency; fastestAddr = a; }
+        }
+        if (!fastestAddr) return;
+        // Same "similar speed" range as the pick, so load spreading stays.
+        if (cur.latency <= MAX(fastest * 1.5, fastest + 0.1)) return;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Pool] stream opening: #%lu at %.0f ms is clearly slower than #%lu at %.0f ms, choosing again",
+               (unsigned long)twab_indexOf(addresses, twab_current), cur.latency * 1000,
+               (unsigned long)twab_indexOf(addresses, fastestAddr), fastest * 1000);
+        twab_current = nil;
+    });
+}
+
 // Errors that mean the proxy itself is the problem, not the user's network
 // or a cancelled request.
 static BOOL twab_isProxyFailure(NSError *error) {
@@ -270,11 +300,20 @@ void twab_proxyPoolCheckNow(NSArray<NSString *> *addresses,
                 } else if (result == TWABCheckDown) {
                     s.up = @NO;
                     if ([twab_current isEqualToString:address]) twab_current = nil;
-                    // Look again soon rather than waiting for the next round.
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
-                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                        twab_proxyPoolCheckNow(@[ address ], nil);
-                    });
+                    // Look again soon rather than waiting for the next round:
+                    // one pending re-check per server, and none once the
+                    // address left the list (a new login replaces it, and the
+                    // old one would fail forever).
+                    if (!s.recheckPending) {
+                        s.recheckPending = YES;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+                                       twab_poolQueue(), ^{
+                            s.recheckPending = NO;
+                            if (!twab_poolWanted() ||
+                                ![twab_effectiveProxyAddresses() containsObject:address]) return;
+                            twab_proxyPoolCheckNow(@[ address ], nil);
+                        });
+                    }
                 }
                 @synchronized (results) {
                     [results addObject:[NSString stringWithFormat:@"#%lu %@", (unsigned long)twab_indexOf(addresses, address),

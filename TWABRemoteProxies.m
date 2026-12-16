@@ -12,7 +12,7 @@
 extern NSUserDefaults *tweakDefaults;
 
 // proxies.json format (written by make_proxies.py):
-//   { "v": 2, "proxies": [ { "name": "Portugal", "backup": false, "addr": "<encrypted>" } ] }
+//   { "v": 2, "proxies": [ { "name": "Portugal", "backup": false, "max720": false, "addr": "<encrypted>" } ] }
 // "addr" is user:pass@host:port encrypted with AES-256-CBC, followed by an
 // HMAC-SHA256 tag over IV + ciphertext, base64-encoded. The keys are rebuilt
 // at runtime from pieces in Secrets.h, which is generated locally and kept
@@ -94,7 +94,8 @@ static TWABListResult twab_parseList(NSData *json, NSArray<NSDictionary *> **out
         if (![name isKindOfClass:NSString.class] || !name.length || [addr containsString:@","] ||
             !twab_normalizedProxyURL(addr))
             return TWABListInvalid;
-        [entries addObject:@{ @"name" : name, @"addr" : addr, @"backup" : @([p[@"backup"] boolValue]) }];
+        [entries addObject:@{ @"name" : name, @"addr" : addr, @"backup" : @([p[@"backup"] boolValue]),
+                              @"max720" : @([p[@"max720"] boolValue]) }];
     }
     if (outEntries) *outEntries = entries;
     return TWABListValid;
