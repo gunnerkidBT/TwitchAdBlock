@@ -2,28 +2,28 @@
   "v": 2,
   "proxies": [
     {
-      "name": "Russia",
-      "backup": true,
-      "max720": true,
-      "addr": "d6tVVxFWZH+2RNjkptibKsHteq/6+ziRJtQcFmtAdF7s+KmU/0IVvj1IYqCAe9EkaWHyuEvMd76/7pI4RoD5DbQPq8hhF0eS/G0ji61v8HU="
-    },
-    {
-      "name": "Serbia",
-      "backup": true,
-      "max720": true,
-      "addr": "iPz92jOfMkS5xWqypKJWx03o6J3bEv2kRwZ39sxrrPLG9mb+lhB2er0JIQHsy2V3GZkKfRDLtrtbJT+pFgUBFvLPiz1g2wFSufqkqQb1k3rOaTYyjwx9ydXlwpghVYsn"
-    },
-    {
       "name": "Portugal",
       "backup": false,
       "max720": false,
-      "addr": "5Giq9IEeIHCuDdprkAowDxLFl85pN+r51Gt57ORfArKoEeVeaMrTUbMjnmf4CyN9GFWt1Pg8rdgPSDb3LQEwb4V46gVBRQqk2Fa6UQSjfxkrGWbkDy/RXjjyuMe9nLA9"
+      "addr": "ymGN+L6zQTSm+cruW+wpzpRDqp1iU00cL5WS/1/87MqPQMloSwylju9QBJ6La1wg6vJgIFkAYMW5vhcXD1dj/yI6klvWKEArsL+givQi/+kB0PtgfeZM2zIWAm5pLjgd"
     },
     {
       "name": "Belarus",
       "backup": false,
       "max720": false,
-      "addr": "U91ult1AKnDSYNS8DmtU2XrUQnVfmu6zKL0rBVK30oGnWp+cizBDSWMa4HECV3aXMVAu14QXU7FZ+JtmOpm3DSy+Lh4ZhgYJcrcQOndwIUmTtevdPfH6r5llals9fDtO"
+      "addr": "IkkOtnwks4l3VKLpVDh50S05FDj4FIinEA/Rd6DfnORrvyaHtMX2WO4qYrJ5SLl8ymwKC4olBYrqsaVVTJqM0oFalD+doGqViDWDH5vaVKzp9aqvCt1BoUm+XuW/4KLU"
+    },
+    {
+      "name": "Albania",
+      "backup": false,
+      "max720": false,
+      "addr": "UaT2WMCe+bZLgEwD6DciZRdITolG2bGIqgSTsHPeu1ct+eMsj5b2B7G1AyjQq6jhoxYvl4sacpHGJUHq3DOZkucb3lGhl3hoAKjyM1oxyw+fkznlLH+IIV7w0HxKb6A6"
+    },
+    {
+      "name": "Serbia",
+      "backup": true,
+      "max720": true,
+      "addr": "6/5riS/FoSb7oydrqaIihb+gNG1Mkg+q7n62VZXw6j0mo32BjbMx5XS5tHWYCf7oQflKy6tSbk0BKDXr2hXyJmHAwwx1t/nEvoxpaZNKHzMSv1Z+L/duF0drlbiSlzk/"
     }
   ]
 }
