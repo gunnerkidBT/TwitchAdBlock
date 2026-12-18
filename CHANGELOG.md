@@ -5,6 +5,47 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.36 — December 18, 2026
+
+**Works with Twitch 32.5.** This update is built for the newest Twitch app.
+Everything from 0.1.35 was checked on it: ad blocking, emotes, chat, Stream
+Rewind, sub-only, recovered and unmuted VODs.
+
+**7TV name paints and badges.** Names in chat show the colours and patterns
+people pick on 7TV, and their 7TV badge sits in front of their name. Someone's
+very first message may still show Twitch's colour; the next ones get their
+paint. Off by default (it asks 7TV about the people chatting); turn it on
+in Chat → 7TV Name Paints.
+
+**Pick your own timeout lengths.** For moderators: the three quick lengths
+under Timeout (10 sec, 1 min, 5 min) can be any lengths you like, up to 2
+weeks, so a longer timeout no longer means going through Other... every time.
+Works in every language Twitch offers. Mod View's one-tap Timeout button
+(10 min) can have its own length too. Set them in Chat → Timeout Buttons.
+
+**Your own wide emotes keep their size.** Sending a wide 7TV emote on its
+own (like widepeepoHappy) right after a narrower one could draw it small.
+Fixed.
+
+**Fixed a crash during playback.** The app could close while watching, most
+often a few seconds into a sub-only VOD. Fixed.
+
+**Recovered VODs play after a sub-only VOD.** If you had just watched a
+sub-only VOD, a recovered (unlisted or deleted) VOD could say it wasn't
+available in your region. Fixed.
+
+**No ads on stream previews on Twitch 32.5.** Previews on the home feed and
+in channel lists now ask for the stream the same way the Twitch app normally
+does, which keeps them ad-free.
+
+**VoiceOver reads emote cards correctly.** On a 7TV, BTTV or FFZ emote's card,
+VoiceOver said "Twitch Global Emote". It now reads what the emote is, like
+"7TV channel emote".
+
+**Albania server added.** The servers are now Portugal, Belarus and Albania
+(all up to 1080p), with Serbia as the backup. Russia was removed. This already
+reached your app through the server list.
+
 ## v0.1.35 — December 16, 2026
 
 **New Belarus server with full quality.** The built-in servers are now

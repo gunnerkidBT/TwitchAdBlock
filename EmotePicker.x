@@ -1119,6 +1119,8 @@ static BOOL twab_shownThumbsPending(void) {
         if (recent.count)  { [titles addObject:@"Recently Used"];  [sections addObject:recent]; }
         if (channel.count) { [titles addObject:@"This Channel"];   [sections addObject:channel]; }
         if (global.count)  { [titles addObject:@"Global"];         [sections addObject:global]; }
+        os_log(OS_LOG_DEFAULT, "[TWAB-Picker] sections: recently used %lu, this channel %lu, global %lu",
+               (unsigned long)recent.count, (unsigned long)channel.count, (unsigned long)global.count);
     }
     _titles = titles;
     _fillSection = _fillItem = 0;
@@ -1360,8 +1362,9 @@ static void twab_presentPicker(UIView *chatInput, UIView<UITextInput> *target) {
     UIViewController *presenter = twab_presenterForView(chatInput ?: target);
     if (!presenter) return;
     twab_featureWorked(@"picker-opens");
-    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] opening picker; chat box = %{public}@",
-           target ? NSStringFromClass(target.class) : @"(none)");
+    os_log(OS_LOG_DEFAULT, "[TWAB-Picker] opening picker; chat box = %{public}@%{public}s",
+           target ? NSStringFromClass(target.class) : @"(none)",
+           [tweakDefaults boolForKey:TWABKeyPickerStillEmotes] ? "; stills only" : "");
     if (!target && chatInput) twab_logTextInputs(chatInput);
 
     // Drop the keyboard so the sheet's search field doesn't fight it; the
@@ -1423,6 +1426,7 @@ static TWABEmotePickerButton *twab_makePickerButton(UIView *chatInput, UIView *e
     btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy];
     btn.tintColor = emoticon.tintColor;
     btn.accessibilityLabel = @"7TV, BetterTTV and FrankerFaceZ emotes";
+    btn.accessibilityIdentifier = @"twab-7tv-bar";
     [btn addTarget:btn action:@selector(openPicker) forControlEvents:UIControlEventTouchUpInside];
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     btn.widthConstraint = [btn.widthAnchor constraintEqualToConstant:36];
@@ -1611,6 +1615,7 @@ static void twab_installPickerButton(UIView *chatInput) {
         [btn setTitle:@"7TV" forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightHeavy];
         btn.accessibilityLabel = @"7TV, BetterTTV and FrankerFaceZ emotes";
+        btn.accessibilityIdentifier = @"twab-7tv-keyboard";
         btn.translatesAutoresizingMaskIntoConstraints = NO;
         [btn addTarget:self action:@selector(openPicker) forControlEvents:UIControlEventTouchUpInside];
         UILabel *hint = [UILabel new];

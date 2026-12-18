@@ -40,6 +40,8 @@ extern NSString *const TWABKeyHidePickerButton;
 // frame instead of being upgraded to the animated file once scrolling settles.
 // The still is about 1/50th the size. Default NO; read when the picker opens.
 extern NSString *const TWABKeyPickerStillEmotes;
+extern NSString *const TWABKey7TVCosmetics;
+extern NSString *const TWABKeyTimeoutChoices;
 // NSInteger MB - space for saved emote images (chat 60%, picker 40%). One of
 // 100/250/500/1000; default 500 (the old fixed 300 + 200).
 extern NSString *const TWABKeyEmoteStorageMB;

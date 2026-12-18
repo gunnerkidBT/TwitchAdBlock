@@ -437,6 +437,22 @@ static void twab_prefetchThumb(NSString *provider, NSString *realId, BOOL animat
     }] resume];
 }
 
+// Issue #37: why one of your own emotes is drawn square. Fetches the width
+// when it isn't known, so the next layout of the line can use it.
+NSString *twab_emoteSquareReason(NSString *fakeId) {
+    NSDictionary *entry = fakeId.length ? twab_entryForFakeId(fakeId) : nil;
+    if (!entry) return @"not one of ours";
+    NSString *key = [NSString stringWithFormat:@"%@/%@", entry[@"provider"], entry[@"id"]];
+    NSMutableDictionary *store = twab_ratioStore();
+    NSNumber *r;
+    @synchronized (store) { r = store[key]; }
+    if (!r) {
+        twab_prefetchThumb(entry[@"provider"], entry[@"id"], [entry[@"animated"] boolValue]);
+        return [NSString stringWithFormat:@"%@ (%@) width not known yet, fetching it", entry[@"word"], entry[@"provider"]];
+    }
+    return [NSString stringWithFormat:@"%@ (%@) is %.2f wide, square by design", entry[@"word"], entry[@"provider"], r.doubleValue];
+}
+
 // Register an emote word -> (provider, realId, animated, room). Allocates a
 // synthetic id and updates all indexes atomically. Per room, a name already
 // held by a higher-ranked provider (twab_providerRank) keeps it; the same
@@ -1417,6 +1433,13 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
     }
     isGql = isGql || isPlayerMeta;
     // Route ad-related requests through the proxy.
+    if (isMasterPlaylist && adBlockOn && !(proxyAddrs.count && !twab_isExternalPlayback())) {
+        NSString *what = request.URL.lastPathComponent;
+        const char *why = !proxyEnabled ? "proxy off" : !proxyAddrs.count ? "no server up" : "external playback";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            os_log(OS_LOG_DEFAULT, "[TWAB-Pool] %{public}@ master went direct: %{public}s", what, why);
+        });
+    }
     if ((isMasterPlaylist || isGql || isPlaylistOrWeaver) && proxyAddrs.count && !twab_isExternalPlayback()) {
         if (isMasterPlaylist) {
             os_log(OS_LOG_DEFAULT,
@@ -1429,10 +1452,18 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
             os_log(OS_LOG_DEFAULT,
                 "[TWAB-URL] subscriber/turbo detected — skipping proxy host=%{public}@",
                 request.URL.host);
+            NSString *what = request.URL.lastPathComponent;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                os_log(OS_LOG_DEFAULT, "[TWAB-Pool] %{public}@ master went direct: subscriber or Turbo", what);
+            });
         } else if (isMasterPlaylist && twab_channelIsWhitelisted(request.URL)) {
             os_log(OS_LOG_DEFAULT,
                 "[TWAB-URL] whitelisted channel — skipping proxy path=%{public}@",
                 request.URL.path);
+            NSString *what = request.URL.lastPathComponent;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                os_log(OS_LOG_DEFAULT, "[TWAB-Pool] %{public}@ master went direct: channel on the skip list", what);
+            });
         } else {
             // Try Luminous URL rewrite (master playlist only).
             BOOL rewrote = NO;
@@ -1508,7 +1539,24 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
                                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                             twab_featureWorked(@"ad-proxy");
                             twab_logRequest(isGql ? @"routed GQL via proxy" : @"routed via proxy", request.URL);
-                            if ((isMasterPlaylist || isPlaylistOrWeaver) &&
+                            if (isMasterPlaylist) {
+                                // Which server this stream went through (the pick only
+                                // logs when it changes).
+                                NSUInteger i = [twab_effectiveProxyAddresses() indexOfObject:connectAddr];
+                                NSArray<NSString *> *names = [tweakDefaults boolForKey:TWABKeyAdBlockCustomProxyEnabled] ? nil : twab_defaultProxyNames();
+                                NSString *via = i < names.count ? names[i] : (i != NSNotFound ? [NSString stringWithFormat:@"custom #%lu", (unsigned long)i + 1] : @"?");
+                                os_log(OS_LOG_DEFAULT, "[TWAB-Pool] master playlist via %{public}@", via);
+                                // Opening a stream is the log's busiest moment and lines
+                                // get dropped; say it again once things settle.
+                                NSString *what = request.URL.lastPathComponent;
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                                    os_log(OS_LOG_DEFAULT, "[TWAB-Pool] %{public}@ master went via %{public}@", what, via);
+                                });
+                            }
+                            // The player's own stats/poe calls need the stand-in too:
+                            // handed the proxy task, the player can't find it when the
+                            // data arrives and crashes (sub-only VOD, 32.5 t2, 2026-12-16).
+                            if ((isMasterPlaylist || isPlaylistOrWeaver || isPlayerMeta) &&
                                 [NSStringFromClass([((NSURLSession *)self).delegate class]) isEqualToString:@"IVSPlayerURLSessionDelegate"])
                                 return twab_playerTaskForProxiedTask(task);
                             return task;
@@ -1631,6 +1679,8 @@ static NSString *twab_shiftEmoteRanges(NSString *value, NSArray<NSArray<NSNumber
     return [outGroups componentsJoinedByString:@"/"];
 }
 
+extern void twab_cosmeticsNoteChatter(NSString *displayName, NSString *userId);  // TWABCosmetics.m
+
 static NSString *twab_injectIRCEmotes(NSString *line) {
     if (![line hasPrefix:@"@"]) return nil;
     NSRange privmsg = [line rangeOfString:@" PRIVMSG #"];
@@ -1648,6 +1698,8 @@ static NSString *twab_injectIRCEmotes(NSString *line) {
     NSRange tagsEnd = [line rangeOfString:@" :"];
     if (tagsEnd.location == NSNotFound) return nil;
     NSString *tagsPart = [line substringToIndex:tagsEnd.location];
+
+    twab_cosmeticsNoteChatter(twab_extractTag(tagsPart, @"display-name"), twab_extractTag(tagsPart, @"user-id"));
 
     // Kick off channel emote load on first sight of a new room-id.
     NSString *roomId = twab_extractTag(tagsPart, @"room-id");
@@ -2440,9 +2492,26 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
             }
             offset += r.length + 1;
         }
+        static int matchLogs;
+        if (matchLogs < 30 && slots.count) {
+            matchLogs++;
+            NSMutableArray *em = [NSMutableArray array];
+            for (NSUInteger i = 0; i < words.count; i++)
+                if ([rendered[start + i] isEqualToString:@"\uFFFC"]) [em addObject:words[i]];
+            os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own line sized from %{public}@ sent %.0f s ago: %{public}@ (%lu remembered)",
+                   m == twab_draftEntry ? @"the draft" : @"a message", CFAbsoluteTimeGetCurrent() - [m[@"t"] doubleValue],
+                   [em componentsJoinedByString:@" "], (unsigned long)snapshot.count);
+        }
         return slots.count ? slots : nil;
     }
-    if (mineSeen && ownLogs < 12) {
+    // A badge before your name is an attachment too: only a line whose
+    // message part has one counts (issue #37 logs were full of badge-only lines).
+    BOOL emoteInMessage = NO;
+    NSUInteger afterName = 0;
+    while (afterName < rendered.count && ![rendered[afterName] hasSuffix:@":"]) afterName++;
+    for (NSUInteger i = afterName + 1; i < rendered.count && !emoteInMessage; i++)
+        emoteInMessage = [rendered[i] rangeOfString:@"\uFFFC"].location != NSNotFound;
+    if (mineSeen && emoteInMessage && ownLogs < 12) {
         ownLogs++;
         // Issue #34: a one-emote line didn't match the one-emote draft. Show
         // the shown message words and the newest remembered one as code

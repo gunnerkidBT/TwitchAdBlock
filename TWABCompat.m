@@ -96,6 +96,8 @@ void twab_featureWorked(NSString *key) {
         if ([twab_featuresThisLaunch containsObject:key]) return;
         [twab_featuresThisLaunch addObject:key];
     }
+    // Once per launch: lets a log (or tools/apptest) show what actually ran.
+    os_log(OS_LOG_DEFAULT, "[TWAB-Works] %{public}@", key);
     dispatch_async(twab_compatQueue(), ^{
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         NSMutableDictionary *all = [[d dictionaryForKey:TWABCompatFeaturesKey] mutableCopy] ?: [NSMutableDictionary dictionary];

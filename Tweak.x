@@ -383,6 +383,9 @@ NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
       continue;
     }
     NSInteger secs = twab_magicDurationSeconds(raw);
+    // Issue #38: one of the three quick rows was tapped -> your length.
+    extern NSInteger twab_timeoutSecondsFor(NSInteger seconds);
+    if (secs > 0) secs = twab_timeoutSecondsFor(secs);
     NSString *fixed = secs > 0 ? twab_formatMagicDuration(secs) : nil;
     os_log(OS_LOG_DEFAULT, "[TWAB-Mod] %{public}@ expiresIn=%{public}@ -> %{public}@",
            op[@"operationName"] ?: @"?", raw, fixed ?: @"(left as is)");
@@ -1551,6 +1554,8 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
     NSData *edited = [buf twab_dataHidingLeaderboardsForRequest:task.originalRequest];
     if (twab_requestNamesOperation(task.originalRequest, @"ChatEmoteSets"))
       edited = twab_injectChatEmoteSets(edited, task.originalRequest);
+    if (task.error && twab_isEmoteCardRequest(task.originalRequest))
+      os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] card query failed: %{public}@ %ld", task.error.domain, (long)task.error.code);
     if (!task.error && twab_isEmoteCardRequest(task.originalRequest))
       edited = twab_emoteCardRepair(edited, task.originalRequest);
     edited = twab_rewriteWatchLimitBytes(edited, task.currentRequest, NSStringFromClass([delegate class]));
@@ -2826,8 +2831,60 @@ static BOOL twab_isOwnChatLine(NSString *str) {
   return [clean rangeOfString:[me stringByAppendingString:@": "] options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
+// Issue #37: ids of emotes in your own lines, so the view sizing below can say
+// what it did with them (the text slot was right but the picture stayed small).
+static NSMutableSet<NSString *> *twab_ownEmoteIds;
+static void twab_noteOwnEmoteId(NSString *eid) {
+  @synchronized (NSNull.null) {
+    if (!twab_ownEmoteIds) twab_ownEmoteIds = [NSMutableSet set];
+    if (twab_ownEmoteIds.count < 200) [twab_ownEmoteIds addObject:eid];
+  }
+}
+static void twab_logOwnEmoteView(NSString *eid, NSString *what) {
+  if (!eid.length) return;
+  BOOL own;
+  @synchronized (NSNull.null) { own = [twab_ownEmoteIds containsObject:eid]; }
+  if (!own) return;
+  static NSMutableSet *said;
+  if (!said) said = [NSMutableSet set];
+  NSString *key = [NSString stringWithFormat:@"%@ %@", eid, what];
+  if (said.count >= 40 || [said containsObject:key]) return;
+  [said addObject:key];
+  os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own emote %{public}@ view: %{public}@", eid, what);
+}
+
 // Returns the U+FFFC indexes the typed/sent match found to be zero-width
 // emotes right after another emote.
+// Issue #37: a line of yours is matched to what you sent by its shape only,
+// and "you: <emote>" fits every one-emote message you sent. Once a line has
+// its widths, keep them for that line (keyed by its first emote's event
+// emitter, which it has from its first layout) so a later message with the
+// same shape (Binoculars after widepeepoHappy) can't resize it.
+static NSArray<NSValue *> *twab_ownLineSlots(NSAttributedString *s) {
+  NSString *str = s.string;
+  NSRange colon = [str rangeOfString:@": "];
+  uintptr_t key = 0;
+  for (NSUInteger i = colon.location == NSNotFound ? str.length : colon.location; i < str.length && !key; i++) {
+    if ([str characterAtIndex:i] != 0xFFFC) continue;
+    NSData *d = [s attribute:@"EventEmitter" atIndex:i effectiveRange:NULL];
+    if ([d isKindOfClass:NSData.class] && d.length == sizeof(void *)) [d getBytes:&key length:sizeof(key)];
+  }
+  static NSMutableDictionary<NSNumber *, NSArray *> *byLine;
+  @synchronized (NSNull.null) {
+    if (!byLine) byLine = [NSMutableDictionary dictionary];
+    NSArray *e = key ? byLine[@(key)] : nil;
+    if (e && [e[0] isEqualToString:str]) return e[1];
+  }
+  NSArray<NSValue *> *slots = twab_sentEmoteSlots(str);
+  if (key && slots.count) {
+    @synchronized (NSNull.null) {
+      if (byLine.count > 400) [byLine removeAllObjects];
+      byLine[@(key)] = @[str, slots];
+    }
+  }
+  return slots;
+}
+
 static NSIndexSet *twab_widenSentAttachments(NSAttributedString *s) {
   // Exact emotes first; the typed/sent match only fills in the rest.
   NSMutableIndexSet *exact = [NSMutableIndexSet indexSet];
@@ -2844,8 +2901,18 @@ static NSIndexSet *twab_widenSentAttachments(NSAttributedString *s) {
       CGRect b = att.bounds;
       if (b.size.height <= 0) continue;
       [exact addIndex:i];
+      twab_noteOwnEmoteId(eid);
       CGFloat q = twab_wideRatioForEmoteId(eid);
       CGFloat w = q > 0 ? round(b.size.height * round(q * 4.0) / 4.0) : b.size.height;
+      if (q <= 0) {
+        static NSMutableSet *told;
+        if (!told) told = [NSMutableSet set];
+        if (told.count < 20 && ![told containsObject:eid]) {
+          [told addObject:eid];
+          extern NSString *twab_emoteSquareReason(NSString *fakeId);
+          os_log(OS_LOG_DEFAULT, "[TWAB-Sent] own emote %{public}@ drawn square: %{public}@", eid, twab_emoteSquareReason(eid));
+        }
+      }
       if (fabs(b.size.width - w) > 0.5) {
         static int logs;
         if (logs < 12) {
@@ -2858,7 +2925,7 @@ static NSIndexSet *twab_widenSentAttachments(NSAttributedString *s) {
       }
     }
   }
-  for (NSValue *v in twab_sentEmoteSlots(s.string)) {
+  for (NSValue *v in twab_ownLineSlots(s)) {
     NSRange r = v.rangeValue;
     if (r.location >= s.length || [exact containsIndex:r.location]) continue;
     NSTextAttachment *att = [s attribute:NSAttachmentAttributeName atIndex:r.location effectiveRange:NULL];
@@ -2951,9 +3018,34 @@ static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, 
   return out ?: s;
 }
 
+extern NSAttributedString *twab_cosmeticsApply(NSAttributedString *s);  // TWABCosmetics.m
+extern void twab_cosmeticsAfterDraw(NSLayoutManager *lm, NSRange glyphs, CGPoint origin);
+
+%hook NSLayoutManager
+- (void)drawGlyphsForGlyphRange:(NSRange)glyphsToShow atPoint:(CGPoint)origin {
+  %orig;
+  twab_cosmeticsAfterDraw(self, glyphsToShow, origin);
+}
+%end
+
+static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig);
+
 %hook RCTTextLayoutManager
 - (NSAttributedString *)_nsAttributedStringFromAttributedString:(const void *)attributedString {
-  NSAttributedString *result = twab_emoteCardLabelText(%orig);
+  NSAttributedString *laid = twab_chatLayoutText(%orig);
+  // Issue #38: the viewer card's timeout rows show your lengths.
+  if (laid.length && laid.length <= 12) {
+    extern NSString *twab_timeoutRelabel(NSString *text);
+    NSString *mine = twab_timeoutRelabel(laid.string);
+    if (mine) return [[NSAttributedString alloc] initWithString:mine attributes:[laid attributesAtIndex:0 effectiveRange:NULL]];
+  }
+  // Paints last: the name has to be measured at its final (scaled) size.
+  return laid.length && twab_isChatMessageLine(laid.string) ? twab_cosmeticsApply(laid) : laid;
+}
+%end
+
+static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig) {
+  NSAttributedString *result = twab_emoteCardLabelText(orig);
   if (result.length) {
     twab_widenMarkedAttachments(result);
     result = twab_joinZeroWidthAttachments(result, twab_widenSentAttachments(result));
@@ -2963,6 +3055,11 @@ static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, 
   BOOL textScaled = fabs(scale - 1.0) >= 0.01, emotesScaled = fabs(emoteScale - 1.0) >= 0.01;
   if ((!textScaled && !emotesScaled) || result.length == 0 || !twab_isChatMessageLine(result.string)) return result;
 
+  static BOOL loggedScale;
+  if (!loggedScale) {
+    loggedScale = YES;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Chat] chat size applied: text x%.2f, emotes x%.2f", scale, emoteScale);
+  }
   NSMutableAttributedString *scaled = [result mutableCopy];
   if (emotesScaled) twab_growEmoteSlots(scaled, emoteScale);
   if (!textScaled) return scaled;
@@ -2979,6 +3076,17 @@ static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, 
                    range:range];
   }];
   return scaled;
+}
+
+// The emote card's label is swapped when drawn (above); VoiceOver reads the
+// view's accessibility text instead, which still said "Twitch Global Emote".
+%hook RCTParagraphComponentView
+- (NSString *)accessibilityLabel {
+  NSString *s = %orig;
+  if (!s.length || s.length > 48) return s;
+  NSAttributedString *t = [[NSAttributedString alloc] initWithString:s];
+  NSAttributedString *swapped = twab_emoteCardLabelText(t);
+  return swapped == t ? s : swapped.string;
 }
 %end
 
@@ -3481,6 +3589,30 @@ static BOOL twab_layoutZeroWidthEmote(UIView *view, NSString *eid) {
   return YES;
 }
 
+// React Native measures a paragraph once per content and reuses the result:
+// "you: <emote>" is the same content whichever emote it holds, so your line
+// can get the emote space of an earlier one before our text layout runs
+// (widepeepoHappy in Binoculars' 30 pt: issue #37). When the emote is the
+// whole message nothing is to its right, so it can take its own width.
+static BOOL twab_isSoloEmoteLine(UIView *slot) {
+  UIView *para = slot.superview;
+  for (int k = 0; k < 3 && para && ![NSStringFromClass(para.class) containsString:@"Paragraph"]; k++) para = para.superview;
+  if (!para || ![para respondsToSelector:@selector(attributedText)]) return NO;
+  NSString *str = [(NSAttributedString *)[para valueForKey:@"attributedText"] string];
+  if (!twab_isChatMessageLine(str)) return NO;
+  NSRange sep = [str rangeOfString:@"\u2069: \u2068"];
+  if (sep.location == NSNotFound) return NO;
+  NSUInteger emotes = 0;
+  for (NSUInteger i = NSMaxRange(sep); i < str.length; i++) {
+    unichar c = [str characterAtIndex:i];
+    if (c == 0xFFFC) { emotes++; continue; }
+    if (c == ' ' || c == 0x200E || c == 0x200F || (c >= 0x2066 && c <= 0x2069) || c == 0x200B || c == 0x034F || c == 0xDB40 ||
+        (c >= 0xDC00 && c <= 0xDC7F)) continue;
+    return NO;
+  }
+  return emotes == 1;
+}
+
 static void twab_layoutWideEmote(UIView *view) {
   NSString *zid = twab_chatEmoteId(view);
   if (twab_isZeroWidthEmoteId(zid)) {
@@ -3493,9 +3625,26 @@ static void twab_layoutWideEmote(UIView *view) {
   // Only grow into a slot the text layout actually widened; otherwise the
   // emote would cover its neighbours.
   CGFloat slotW = view.superview.bounds.size.width;
+  if (q > 1.15 && h >= 10 && h <= 80 && slotW < round(h * q) - 1 && twab_isSoloEmoteLine(view.superview)) {
+    static int soloLogs;
+    if (soloLogs++ < 6)
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] emote %{public}@ alone in its message: given its own width %.0f (space was %.0f)",
+             twab_chatEmoteId(view), round(h * q), slotW);
+    slotW = round(h * q);
+  }
   if (q <= 0 || h < 10 || h > 80 || slotW < h * 1.15) {
     static int skipLogs;
     NSString *eid = twab_chatEmoteId(view);
+    // A slot made wide for this emote, but no width known for the id the view
+    // carries: the view and the text disagree about which emote this is.
+    static int idLogs;
+    if (q <= 0 && eid.length && h >= 10 && slotW > h * 1.5 && idLogs < 8 && view.window) {
+      idLogs++;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Emote] emote view id=%{public}@ sits in a %.0f wide slot (h %.0f) but no width is known for it",
+             eid, slotW, h);
+    }
+    twab_logOwnEmoteView(eid, [NSString stringWithFormat:@"left at %.0fx%.0f (slot %.0f wide, ratio %.2f, h %.0f)",
+                                  view.bounds.size.width, view.bounds.size.height, slotW, q, h]);
     if (q > 0 && skipLogs < 6) {
       skipLogs++;
       os_log(OS_LOG_DEFAULT, "[TWAB-Emote] wide emote %{public}@ not grown: h=%.0f slot=%.0f ratio=%.2f",
@@ -3530,6 +3679,13 @@ static void twab_layoutWideEmote(UIView *view) {
   if (!CGPointEqualToPoint(view.center, c)) view.center = c;
   twab_fitEmoteImageViews(view, b);
   twab_unclipToChatList(view);
+  UIView *pic = nil;
+  for (NSMutableArray<UIView *> *q2 = [NSMutableArray arrayWithObject:view]; q2.count && !pic;) {
+    UIView *x = q2.firstObject; [q2 removeObjectAtIndex:0];
+    if ([x isKindOfClass:UIImageView.class]) pic = x; else [q2 addObjectsFromArray:x.subviews];
+  }
+  twab_logOwnEmoteView(twab_chatEmoteId(view), [NSString stringWithFormat:@"grown to %.0f wide (slot %.0f, ratio %.2f), picture %.0fx%.0f",
+                                                 w, slotW, q, pic.frame.size.width, pic.frame.size.height]);
 }
 
 static void twab_scaleEmoteIfNeeded(UIView *view) {
@@ -4025,6 +4181,14 @@ extern BOOL twab_isZeroWidthEmoteId(NSString *fakeId);
   // Emote Size: emotes (26 pt; badges are 18) in the message part grow before
   // the line is measured, so the line itself gets taller and nothing overlaps.
   CGFloat scale = (inMsg && r.size.height > 20) ? twab_emoteScale() : 1;
+  static CGFloat loggedReplayScale;  // logs again when the setting changes
+  if (inMsg && r.size.height > 20 && scale != loggedReplayScale) {
+    loggedReplayScale = scale;
+    // Replay chat draws a burst of lines at once, which the log drops; say it after.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      os_log(OS_LOG_DEFAULT, "[TWAB-Chat] replay emote size x%.2f", scale);
+    });
+  }
   if (scale > 1.01) {
     out.size.width = round(out.size.width * scale);
     out.size.height = round(r.size.height * scale);
@@ -4596,6 +4760,11 @@ static void twab_noteEmoteTap(UIWindow *window, UIEvent *event) {
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
     if (event.type == UIEventTypeTouches) twab_noteEmoteTap((UIWindow *)self, event);
+    if (event.type == UIEventTypeTouches) {
+        extern void twab_timeoutNoteTouch(UIView *view);
+        for (UITouch *t in event.allTouches)
+            if (t.phase == UITouchPhaseBegan) { twab_timeoutNoteTouch(t.view); break; }
+    }
     if (!twab_launchTouched && event.type == UIEventTypeTouches) {
         for (UITouch *t in event.allTouches)
             if (t.phase == UITouchPhaseBegan) { twab_launchTouched = YES; break; }
@@ -5134,6 +5303,9 @@ static void twab_handleAdFree(void) {
     [tweakDefaults setBool:YES forKey:TWABKeyHideAdFreeButton];
   if (![tweakDefaults objectForKey:TWABKeyBlockTracking])
     [tweakDefaults setBool:YES forKey:TWABKeyBlockTracking];
+  // Off by default: it asks 7TV about chatters (extra network requests).
+  if (![tweakDefaults objectForKey:TWABKey7TVCosmetics])
+    [tweakDefaults setBool:NO forKey:TWABKey7TVCosmetics];
   if (![tweakDefaults objectForKey:TWABKeyFixAgeGate])
     [tweakDefaults setBool:YES forKey:TWABKeyFixAgeGate];
   // Saved values of settings that were removed.

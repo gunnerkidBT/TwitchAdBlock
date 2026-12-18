@@ -164,6 +164,10 @@ void twab_emoteCardOpening(NSURLRequest *request) {
     NSString *eid = twab_cardEmoteId(request, NULL, NULL);
     if (!eid) return;
     NSDictionary *entry = [tweakDefaults boolForKey:TWABKeyEmotesEnabled] ? twab_emoteEntry(eid) : nil;
+    static int asked;
+    if (asked++ < 20)
+        os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] card asked for %{public}@ (%{public}s)", eid,
+               entry ? "one of ours" : [eid hasPrefix:@"9"] && eid.length == 10 ? "ours by id, but not in the emote list now" : "Twitch's");
     @synchronized (twab_cardLock()) {
         BOOL recent = entry && CFAbsoluteTimeGetCurrent() - twab_tapTime < 3 && twab_tapBase;
         BOOL onBase = recent && twab_sameEmote(entry, twab_tapBase);

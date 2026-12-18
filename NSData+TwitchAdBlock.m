@@ -378,6 +378,20 @@ static void twab_spoofPlatformVars(id node, NSString *spoof, NSString *path, NSM
     }
 }
 
+// The player type a token request asks for, wherever it sits in the variables.
+static NSString *twab_findPlayerType(id node, int depth) {
+    if (depth > 4 || ![node isKindOfClass:NSDictionary.class]) return nil;
+    for (NSString *k in (NSDictionary *)node) {
+        id v = ((NSDictionary *)node)[k];
+        NSString *lk = [k isKindOfClass:NSString.class] ? k.lowercaseString : @"";
+        if ([v isKindOfClass:NSString.class] && ([lk isEqualToString:@"playertype"] || [lk isEqualToString:@"player_type"]))
+            return v;
+        NSString *deeper = twab_findPlayerType(v, depth + 1);
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
 static void twab_applyFeedTokenSpoof(NSMutableDictionary *op) {
     NSString *opName = op[@"operationName"];
     if (![opName isKindOfClass:NSString.class] || !([opName containsString:@"FeedItems"] || [opName containsString:@"FeedPreload"])) return;
@@ -395,7 +409,11 @@ static void twab_applyFeedTokenSpoof(NSMutableDictionary *op) {
 }
 
 static void twab_applyPlatformSpoof(NSMutableDictionary *op) {
-    twab_applyFeedTokenSpoof(op);
+    // Feed preview tokens keep platform "ios": from Twitch 32.5 the feed query
+    // honours a spoofed platform, and an unknown one gets web pre-rolls on
+    // previews (missmikkaa via Portugal and Belarus, 2026-12-16). Kept for
+    // testing; not called.
+    (void)twab_applyFeedTokenSpoof;
     NSString *opName = op[@"operationName"];
     NSString *query  = op[@"query"];
     NSString *spoof  = [NSUUID UUID].UUIDString;
@@ -415,6 +433,17 @@ static void twab_applyPlatformSpoof(NSMutableDictionary *op) {
     if (isStream || isVod) {
         NSMutableDictionary *vars = op[@"variables"];
         if (![vars isKindOfClass:NSMutableDictionary.class]) return;
+        // Previews (player type "autoplay") keep platform "ios": on Twitch 32.5
+        // they fetch their token here too, and a random platform gets them web
+        // pre-rolls (missmikkaa preview via Portugal, 2026-12-18), the same as
+        // the feed query did on 2026-12-16.
+        NSString *playerType = twab_findPlayerType(vars, 0);
+        if ([playerType.lowercaseString isEqualToString:@"autoplay"]) {
+            static int previewLogs;
+            if (previewLogs++ < 5)
+                os_log(OS_LOG_DEFAULT, "[TWAB-Token] %{public}@: preview token (autoplay), platform left as is", opName ?: @"?");
+            return;
+        }
         // 29.x: playerType at top level of variables
         if (vars[@"playerType"])
             vars[@"playerType"] = spoof;

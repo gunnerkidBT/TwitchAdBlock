@@ -852,8 +852,21 @@ void twab_recoveryVodToken(NSData *data, NSURLRequest *request, void (^done)(NSD
         id vj = value ? [NSJSONSerialization JSONObjectWithData:[value dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:nil] : nil;
         if ([vj isKindOfClass:NSMutableDictionary.class] && vj[@"vod_id"]) {
             vj[@"vod_id"] = @([sid longLongValue]);
+            // The template is whichever real VOD token came last. A sub-only VOD's
+            // lists every quality in chansub.restricted_bitrates, and the player
+            // then refuses the recovered VOD ("not available in your region")
+            // before it ever asks usher (2026-12-16). Carry no restrictions over.
+            if ([vj[@"chansub"] isKindOfClass:NSMutableDictionary.class])
+                vj[@"chansub"][@"restricted_bitrates"] = @[];
+            vj[@"authorization"] = @{ @"forbidden": @NO, @"reason": @"" };
+            vj[@"expires"] = @((long long)NSDate.date.timeIntervalSince1970 + 20 * 3600);
             NSData *nv = [NSJSONSerialization dataWithJSONObject:vj options:0 error:nil];
             if (nv) tok[@"value"] = [[NSString alloc] initWithData:nv encoding:NSUTF8StringEncoding];
+        }
+        if ([tok[@"authorization"] isKindOfClass:NSMutableDictionary.class]) {
+            NSMutableDictionary *auth = tok[@"authorization"];
+            if (auth[@"isForbidden"]) auth[@"isForbidden"] = @NO;
+            if (auth[@"forbiddenReasonCode"]) auth[@"forbiddenReasonCode"] = @"NONE";
         }
         id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         NSArray *ops = [root isKindOfClass:NSArray.class] ? root : ([root isKindOfClass:NSDictionary.class] ? @[root] : nil);

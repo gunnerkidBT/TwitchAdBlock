@@ -331,7 +331,8 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
                      @{@"s": @2, @"rows": @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
-                     @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")}];
+                     @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
+                     @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
             return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1], @"title": none}];
         case TWABPageGeneral:
@@ -600,6 +601,14 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                              on:[tweakDefaults boolForKey:TWABKeyRemoveChatDelay]
                                          action:@selector(removeChatDelaySwitchChanged:)
                                      identifier:@"RemoveChatDelaySwitch"];
+            if (indexPath.row >= 10 && indexPath.row <= 13) return [self timeoutChoiceCell:indexPath.row - 10];
+            if (indexPath.row == 9)
+                return [self switchCellWithTitle:LOC(@"settings.7tvcosmetics.title", @"7TV Name Paints")
+                                        subtitle:LOC(@"settings.7tvcosmetics.desc",
+                                                     @"Show the colours, patterns and badges 7TV users pick for their name in chat. Asks 7TV about the people chatting, so it uses a little extra data. Needs 3rd-Party Emotes on.")
+                                             on:[tweakDefaults boolForKey:TWABKey7TVCosmetics]
+                                         action:@selector(cosmeticsSwitchChanged:)
+                                     identifier:@"7TVCosmeticsSwitch"];
         {
             NSString *desc = LOC(@"settings.emotes.reload.desc", @"Clear saved emotes and their images and download them again. Use it if emotes look wrong or are missing.");
             unsigned long long bytes = twab_emoteImageCacheBytes();
@@ -1716,9 +1725,96 @@ static BOOL twab_hasDeferredMenus(void) {
 // Chat rows: auto-claim, 3rd-party emotes, keep deleted messages, emote
 // size, text size, still emotes in the picker, emote storage, reload emotes
 // (always last).
-// Last row (8) is Remove Chat Delay; Reload Emotes stays at row 7.
+// Rows 8 and 9 are Remove Chat Delay and 7TV Name Paints; Reload Emotes stays at row 7.
+// Rows 10-12: the viewer card's three timeout lengths (issue #38); 13: the
+// one-tap Timeout button (Mod View).
 - (NSInteger)chatRowCount {
-    return 9;
+    return 14;
+}
+
+extern NSArray<NSNumber *> *twab_timeoutChoices(void);
+extern void twab_setTimeoutChoice(NSInteger slot, NSInteger seconds);
+extern NSString *twab_timeoutLabel(NSInteger s);
+extern NSInteger twab_parseTimeout(NSString *text);
+
+// One of the three lengths under TIMEOUT when you tap a name as a moderator.
+- (UITableViewCell *)timeoutChoiceCell:(NSInteger)slot {
+    NSString *reuse = [NSString stringWithFormat:@"TimeoutChoiceCell%ld", (long)slot];
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:reuse];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    NSString *title = slot == 3 ? LOC(@"settings.timeout.quick", @"One-Tap Timeout")
+                                : [NSString stringWithFormat:LOC(@"settings.timeout.choice", @"Button %ld"), (long)slot + 1];
+    NSString *sub = slot == 3 ? LOC(@"settings.timeout.quick.desc",
+        @"The Timeout button in Mod View, which times someone out in one tap. Twitch's is 10 min.")
+                  : slot == 0 ? LOC(@"settings.timeout.desc",
+        @"The three lengths under Timeout when you tap someone's name in a channel you moderate. Twitch's are 10 sec, 1 min and 5 min; Other... still lets you type any length.") : nil;
+    [self twab_styleCell:cell title:title subtitle:sub color:nil titleColor:nil];
+    NSInteger current = [twab_timeoutChoices()[slot] integerValue];
+    id menu = nil;
+    if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        __weak typeof(self) weakSelf = self;
+        NSMutableArray *actions = [NSMutableArray array];
+        NSArray *presets = @[@10, @30, @60, @300, @600, @1800, @3600, @7200, @21600, @43200, @86400, @172800, @604800, @1209600];
+        BOOL found = NO;
+        for (NSNumber *option in presets) {
+            NSInteger value = option.integerValue;
+            UIAction *a = [UIAction actionWithTitle:twab_timeoutLabel(value) image:nil identifier:nil
+                                            handler:^(__kindof UIAction *_) {
+                twab_setTimeoutChoice(slot, value);
+                dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.tableView reloadData]; });
+            }];
+            a.state = value == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+            if (value == current) found = YES;
+            [actions addObject:a];
+        }
+        UIAction *custom = [UIAction actionWithTitle:found ? LOC(@"settings.timeout.custom", @"Custom…")
+                                                           : [NSString stringWithFormat:@"%@ (%@)", LOC(@"settings.timeout.custom", @"Custom…"), twab_timeoutLabel(current)]
+                                               image:nil identifier:nil handler:^(__kindof UIAction *_) {
+            [weakSelf askCustomTimeoutForSlot:slot];
+        }];
+        custom.state = found ? UIMenuElementStateOff : UIMenuElementStateOn;
+        menu = [UIMenu menuWithTitle:@"" children:@[
+            [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:actions],
+            [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[custom]]]];
+#pragma clang diagnostic pop
+    }
+    [self twab_setMenu:menu value:twab_timeoutLabel(current) onCell:cell];
+    return cell;
+}
+
+- (void)askCustomTimeoutForSlot:(NSInteger)slot {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:slot == 3 ? LOC(@"settings.timeout.quick", @"One-Tap Timeout")
+                                           : [NSString stringWithFormat:LOC(@"settings.timeout.choice", @"Button %ld"), (long)slot + 1]
+                         message:LOC(@"settings.timeout.custom.desc", @"Type a length up to 2 weeks, like 90s, 15m, 3h, 2d or 1w.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *f) {
+        f.placeholder = @"3h";
+        f.autocorrectionType = UITextAutocorrectionTypeNo;
+        f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"settings.launch.cancel", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"settings.proxy.save", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        NSInteger secs = twab_parseTimeout(weakAlert.textFields.firstObject.text);
+        if (secs < 1 || secs > 1209600) {
+            UIAlertController *bad = [UIAlertController alertControllerWithTitle:LOC(@"settings.timeout.bad", @"Couldn't read that length")
+                message:LOC(@"settings.timeout.custom.desc", @"Type a length up to 2 weeks, like 90s, 15m, 3h, 2d or 1w.")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [bad addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [weakSelf presentViewController:bad animated:YES completion:nil];
+            return;
+        }
+        twab_setTimeoutChoice(slot, secs);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 static NSString *twab_storageTitle(NSInteger mb) {
@@ -1831,6 +1927,10 @@ static NSString *twab_storageTitle(NSInteger mb) {
 
 - (void)removeChatDelaySwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyRemoveChatDelay];
+}
+
+- (void)cosmeticsSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKey7TVCosmetics];
 }
 
 - (void)pickerStillEmotesSwitchChanged:(UISwitch *)sw {
@@ -2114,7 +2214,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,
@@ -2184,6 +2284,8 @@ static NSArray<NSString *> *twab_exportKeys(void) {
     NSError *writeErr = nil;
     [json writeToURL:fileURL atomically:YES encoding:NSUTF8StringEncoding error:&writeErr];
     NSArray *items = writeErr ? @[ json ] : @[ fileURL ];  // string fallback if write fails
+    os_log(OS_LOG_DEFAULT, "[TWAB-Settings] export: %{public}s %lu bytes, opening the share sheet",
+           writeErr ? "file failed, sharing text," : "file written,", (unsigned long)json.length);
     UIActivityViewController *av = [[UIActivityViewController alloc]
         initWithActivityItems:items applicationActivities:nil];
     // iPad popover anchor — required for action-style presentations.
@@ -2220,6 +2322,10 @@ extern NSString *twab_screenSummary(void);
                 [strongSelf presentViewController:a animated:YES completion:nil];
                 return;
             }
+            NSNumber *size = nil;
+            [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+            os_log(OS_LOG_DEFAULT, "[TWAB-Settings] send logs: report ready (%lu KB), opening the share sheet",
+                   (unsigned long)(size.unsignedLongValue / 1024));
             UIActivityViewController *av = [[UIActivityViewController alloc]
                 initWithActivityItems:@[ url ] applicationActivities:nil];
             av.popoverPresentationController.sourceView = cell;

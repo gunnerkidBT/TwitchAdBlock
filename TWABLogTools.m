@@ -154,10 +154,20 @@ static unsigned long twab_memoryMB(void) {
 }
 
 // Switch values (NSNumber, TW… keys) as last seen, to log what changed.
-static NSDictionary<NSString *, NSNumber *> *twab_settingsSnapshot(void) {
+// Plus the text settings that are plain picks (server country, launch
+// tab, quality); never the custom proxy address or channel lists.
+static NSDictionary<NSString *, id> *twab_settingsSnapshot(void) {
+    static NSSet *textKeys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        textKeys = [NSSet setWithObjects:@"TWPreferredProxy", @"TWLaunchTab", @"TWLaunchSubTab",
+                    @"TWDefaultQuality", @"TWDefaultQualityCellular", nil];
+    });
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     [tweakDefaults.dictionaryRepresentation enumerateKeysAndObjectsUsingBlock:^(NSString *k, id v, BOOL *stop) {
-        if ([k hasPrefix:@"TW"] && [v isKindOfClass:NSNumber.class]) d[k] = v;
+        if (![k hasPrefix:@"TW"]) return;
+        if ([v isKindOfClass:NSNumber.class] || ([v isKindOfClass:NSString.class] && [textKeys containsObject:k]))
+            d[k] = v;
     }];
     return d;
 }
