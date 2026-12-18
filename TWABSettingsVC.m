@@ -329,7 +329,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case TWABPageAdBlock:
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
-            return @[@{@"s": @2, @"rows": @[@1, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
+            return @[@{@"s": @2, @"rows": @[@1, @9, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
                      @{@"s": @2, @"rows": @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];

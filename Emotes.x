@@ -1813,6 +1813,102 @@ static NSString *twab_injectIRCEmotes(NSString *line) {
     return [newTags stringByAppendingString:[line substringFromIndex:tagsEnd.location]];
 }
 
+// Chat history: the messages shown when chat opens come from the ChatHistory
+// GraphQL query (recentChatMessages), already split into fragments, not over
+// the chat connection, so twab_injectIRCEmotes never sees them and 7TV/BTTV/
+// FFZ words stayed text. Split each plain-text fragment around those words
+// into Emote fragments, with the same invisible wide/zero-width markers the
+// live path puts in the text. Returns YES if anything changed.
+static NSMutableDictionary *twab_historyEmoteFragment(NSString *word, NSString *fakeId) {
+    return [@{@"text": word,
+              @"content": [@{@"__typename": @"Emote", @"emoteID": fakeId, @"setID": @"0", @"token": word} mutableCopy]} mutableCopy];
+}
+
+BOOL twab_injectHistoryEmotes(id data) {
+    if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return NO;
+    NSDictionary *channel = [data isKindOfClass:NSDictionary.class] ? data[@"channel"] : nil;
+    NSString *roomId = [channel isKindOfClass:NSDictionary.class] && [channel[@"id"] isKindOfClass:NSString.class] ? channel[@"id"] : nil;
+    NSArray *msgs = [channel isKindOfClass:NSDictionary.class] ? channel[@"recentChatMessages"] : nil;
+    if (!roomId.length || ![msgs isKindOfClass:NSArray.class] || !msgs.count) return NO;
+    // History arrives as chat opens, often before the channel's emotes: start
+    // the load and give it up to 2 s (the disk cache answers in milliseconds).
+    twab_loadChannelEmotes(roomId);
+    __block NSUInteger roomCount = 0;
+    for (int k = 0; k < 20; k++) {
+        dispatch_sync(twab_emoteQueue(), ^{ roomCount = twab_roomFakeIds()[roomId].count; });
+        if (roomCount) break;
+        [NSThread sleepForTimeInterval:0.1];
+    }
+    NSUInteger added = 0, edited = 0;
+    for (id m in msgs) {
+        if (![m isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *sender = [m[@"sender"] isKindOfClass:NSDictionary.class] ? m[@"sender"] : nil;
+        if ([sender[@"displayName"] isKindOfClass:NSString.class] && [sender[@"id"] isKindOfClass:NSString.class])
+            twab_cosmeticsNoteChatter(sender[@"displayName"], sender[@"id"]);
+        NSMutableDictionary *content = [m[@"content"] isKindOfClass:NSMutableDictionary.class] ? m[@"content"] : nil;
+        NSArray *frags = [content[@"fragments"] isKindOfClass:NSArray.class] ? content[@"fragments"] : nil;
+        if (!frags.count) continue;
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:frags.count];
+        BOOL changed = NO;
+        BOOL prevWasEmote = NO;
+        for (id f in frags) {
+            NSString *text = [f isKindOfClass:NSDictionary.class] && [f[@"text"] isKindOfClass:NSString.class] ? f[@"text"] : nil;
+            id c = [f isKindOfClass:NSDictionary.class] ? f[@"content"] : nil;
+            BOOL plain = text.length && (!c || [c isKindOfClass:NSNull.class]);
+            if (!plain) {
+                [out addObject:f];
+                prevWasEmote = [c isKindOfClass:NSDictionary.class] && [c[@"__typename"] isEqual:@"Emote"];
+                continue;
+            }
+            NSArray<NSString *> *words = [text componentsSeparatedByString:@" "];
+            NSMutableString *pending = [NSMutableString string];  // text not yet flushed
+            BOOL any = NO;
+            for (NSUInteger i = 0; i < words.count; i++) {
+                NSString *w = words[i];
+                NSString *fakeId = w.length ? twab_fakeIdForWord_inRoom(w, roomId) : nil;
+                if (!fakeId) {
+                    if (i) [pending appendString:@" "];
+                    [pending appendString:w];
+                    if (w.length) prevWasEmote = NO;
+                    continue;
+                }
+                any = YES;
+                added++;
+                if (i) {
+                    // Zero-width right after an emote: the space between them
+                    // becomes U+2063 U+2062 (no room in the layout).
+                    if (prevWasEmote && !pending.length && twab_isZeroWidthEmoteId(fakeId))
+                        [pending appendFormat:@"%C%C", (unichar)0x2063, (unichar)0x2062];
+                    else
+                        [pending appendString:@" "];
+                }
+                CGFloat q = twab_wideRatioForEmoteId(fakeId);
+                if (q > 0 && !twab_isZeroWidthEmoteId(fakeId)) {
+                    [pending appendFormat:@"%C", (unichar)0x2063];
+                    for (NSUInteger k = 0, n = (NSUInteger)lround(q * 4.0); k < n; k++) [pending appendFormat:@"%C", (unichar)0x2064];
+                }
+                if (pending.length) [out addObject:[@{@"text": [pending copy], @"content": NSNull.null} mutableCopy]];
+                [pending setString:@""];
+                [out addObject:twab_historyEmoteFragment(w, fakeId)];
+                prevWasEmote = YES;
+            }
+            if (!any) { [out addObject:f]; continue; }
+            changed = YES;
+            if (pending.length) [out addObject:[@{@"text": [pending copy], @"content": NSNull.null} mutableCopy]];
+        }
+        if (changed) { content[@"fragments"] = out; edited++; }
+    }
+    if (edited) {
+        twab_featureWorked(@"emotes-in-chat-history");
+        os_log(OS_LOG_DEFAULT, "[TWAB-Emote] chat history: %lu emotes added to %lu of %lu messages room=%{public}@",
+               (unsigned long)added, (unsigned long)edited, (unsigned long)msgs.count, roomId);
+    } else {
+        os_log(OS_LOG_DEFAULT, "[TWAB-Emote] chat history: no 7TV/BTTV/FFZ words in %lu messages room=%{public}@ (%lu emotes known)",
+               (unsigned long)msgs.count, roomId, (unsigned long)roomCount);
+    }
+    return edited > 0;
+}
+
 // Wrap the completion handler to rewrite each received text frame.
 //
 // The same WebSocket task can have its `receiveMessageWithCompletionHandler:`

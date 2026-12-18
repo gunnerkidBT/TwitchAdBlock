@@ -767,6 +767,12 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
         NSMutableDictionary *op = ops[i];
         if ([op isKindOfClass:NSMutableDictionary.class] && twab_isBellOperation(twab_responseOperationName(op, request, i)))
             twab_fixBellState(op[@"data"], 0, &dirty);
+        // 7TV/BTTV/FFZ emotes in the chat history shown when chat opens.
+        if ([op isKindOfClass:NSMutableDictionary.class] &&
+            [twab_responseOperationName(op, request, i) isEqualToString:@"ChatHistory"]) {
+            extern BOOL twab_injectHistoryEmotes(id data);
+            if (twab_injectHistoryEmotes(op[@"data"])) dirty = YES;
+        }
         // Issue #33: what the server says to a timeout/ban.
         if ([op isKindOfClass:NSDictionary.class] &&
             [twab_responseOperationName(op, request, i) isEqualToString:@"BanUserFromChatRoom"]) {

@@ -5,6 +5,15 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## v0.1.37 — December 18, 2026
+
+**7TV Name Paints setting shows up.** In 0.1.36 the setting was missing from
+Chat settings, so paints couldn't be turned on. It's now in Chat → Emotes.
+
+**7TV, BTTV and FFZ emotes in chat history.** The messages already in chat when
+you open it showed emote names as plain words. They now show as emotes,
+including wide and combined ones.
+
 ## v0.1.36 — December 18, 2026
 
 **Works with Twitch 32.5.** This update is built for the newest Twitch app.
