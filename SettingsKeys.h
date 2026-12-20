@@ -49,6 +49,9 @@ extern NSString *const TWABKeyEmoteStorageMB;
 // messages of users who were timed out / banned (CLEARCHAT), and shows a
 // system line saying what happened instead. Default NO.
 extern NSString *const TWABKeyKeepDeletedMessages;
+// NSInteger - how a kept message looks: 0 red highlight (default), 1 faded and
+// crossed out.
+extern NSString *const TWABKeyDeletedStyle;
 extern NSString *const TWABKeyRemoveChatDelay;
 // BOOL - when YES, the Live page's "From channels you follow" bar of clips /
 // recaps (GraphQL op AnnouncementsRecapsBar) is emptied so it isn't shown.

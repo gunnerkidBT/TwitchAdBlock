@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -153,6 +154,7 @@ static void twab_gqlSave(void) {
 }
 
 void twab_compatNoteRequest(NSURLRequest *request) {
+    TWAB_PERF("compatNoteRequest");
     if (![request.URL.host isEqualToString:@"gql.twitch.tv"]) return;
     NSData *body = request.HTTPBody;
     if (body.length < 20) return;

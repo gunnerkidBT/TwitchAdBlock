@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -252,6 +253,7 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
                 lines[i] = cr ? [l stringByAppendingString:@"\r"] : l;
             }
             if (back) restored++;
+            if (back && !un) twab_featureWorked(@"unmute-vods");
             [ranges addObject:@[fmp4Start[k], fmp4End[k], @(back)]];
         }
         NSString *qkey = twab_qualityKey(playlistURL);
@@ -319,6 +321,7 @@ static NSData *twab_unmutePlaylist(NSData *data, NSURL *playlistURL) {
 @implementation TWABUnmuteProtocol
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    TWAB_PERF("unmute canInit");
     if ([NSURLProtocol propertyForKey:kTWABUnmuteMark inRequest:request]) return NO;
     BOOL unmuteOn = [tweakDefaults boolForKey:TWABKeyUnmuteVODs];
     BOOL subOn = twab_vodRebuildOn();

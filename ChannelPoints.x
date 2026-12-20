@@ -5,6 +5,7 @@
 // Uses headers stashed from passing GQL requests (Authorization,
 // client-integrity, etc.) so no credentials are stored.
 
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import <Foundation/Foundation.h>
 #import <os/log.h>
@@ -150,6 +151,7 @@ static NSString *twab_extractAfter(NSString *text, NSString *prefix) {
 // ─── Response watcher ───────────────────────────────────────────────────────
 
 void twab_pointsCheckResponse(NSData *data, NSURLRequest *request) {
+    TWAB_PERF("pointsCheckResponse");
     if (!data.length || ![request.URL.host isEqualToString:@"gql.twitch.tv"]) return;
     if (![tweakDefaults boolForKey:TWABKeyAutoClaimPoints]) return;
 
@@ -223,8 +225,9 @@ static void twab_parseClaimFromFrame(NSString *frame) {
 }
 
 void twab_pointsCheckFrame(NSString *frame) {
+    TWAB_PERF("pointsCheckFrame");
     if (![frame isKindOfClass:NSString.class]) return;
     if (![tweakDefaults boolForKey:TWABKeyAutoClaimPoints]) return;
-    if ([frame rangeOfString:@"claim-available"].location == NSNotFound) return;
+    if ([frame rangeOfString:@"claim-available" options:NSLiteralSearch].location == NSNotFound) return;
     twab_parseClaimFromFrame(frame);
 }

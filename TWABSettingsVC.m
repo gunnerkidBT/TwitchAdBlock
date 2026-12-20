@@ -4,9 +4,12 @@
 #import <os/log.h>
 #import "Config.h"
 #import "SettingsKeys.h"
+#import "TWABStrings.h"
 #import "ChannelPoints.h"
 #import "NSURLSession+TwitchAdBlock.h"
 #import "TWABProxyPool.h"
+
+extern void twab_delRedraw(void);  // TWABDeleted.m
 
 // Tweak.x: re-applies declutter switches to what is on screen now.
 extern void twab_applySettingsLive(void);
@@ -68,12 +71,9 @@ void twab_settingsStreamOpened(void) {
     });
 }
 
-extern NSBundle *tweakBundle;
 extern NSUserDefaults *tweakDefaults;
 // Emotes.x — clears the emote registry and re-fetches global sets.
 extern void twab_reloadEmotes(void);
-
-#define LOC(x, d) (tweakBundle ? [tweakBundle localizedStringForKey:x value:d table:nil] : (d))
 
 // Grey note after a default server in the country menu.
 static NSString *twab_defaultProxyNote(NSString *address) {
@@ -85,7 +85,7 @@ static NSString *twab_defaultProxyNote(NSString *address) {
     return @"";
 }
 
-@interface TWABSettingsVC () <UIDocumentPickerDelegate>
+@interface TWABSettingsVC () <UIDocumentPickerDelegate, UISearchBarDelegate>
 @property (nonatomic, assign) BOOL adblockEnabled;
 @property (nonatomic, assign) BOOL proxyEnabled;
 @property (nonatomic, assign) BOOL customProxyEnabled;
@@ -103,6 +103,14 @@ static NSString *twab_defaultProxyNote(NSString *address) {
 @property (nonatomic, assign) BOOL vodPage;
 // Which sub-page this screen is (main list or one category).
 @property (nonatomic, assign) NSInteger page;
+// Search (main list only): while there's text, the list shows searchHits.
+@property (nonatomic, copy) NSString *searchText;
+@property (nonatomic, strong) NSArray<NSDictionary *> *searchIndex;
+@property (nonatomic, strong) NSArray<NSDictionary *> *searchHits;
+// Built only to read its rows for the search index, never shown.
+@property (nonatomic, assign) BOOL indexing;
+// The row a search result led to: scrolled to and lit up once shown.
+@property (nonatomic, strong) NSIndexPath *flashPath;
 @end
 
 typedef NS_ENUM(NSInteger, TWABSettingsPage) {
@@ -116,6 +124,8 @@ typedef NS_ENUM(NSInteger, TWABSettingsPage) {
 };
 
 
+
+static NSString *twab_categoryTitle(NSInteger row);
 
 @implementation TWABSettingsVC
 
@@ -192,7 +202,169 @@ typedef NS_ENUM(NSInteger, TWABSettingsPage) {
     // table header; an almost-zero one removes it so the first card sits
     // right under the navigation bar, like Twitch's own settings.
     self.tableView.tableHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, CGFLOAT_MIN)];
-    if (self.proxyEnabled && self.page == TWABPageAdBlock) [self refreshProxyStatus];
+    if (!self.vodPage && self.page == TWABPageMain && !self.indexing) {
+        UISearchBar *bar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 56)];
+        bar.searchBarStyle = UISearchBarStyleMinimal;
+        bar.placeholder = LOC(@"settings.search.placeholder", @"Search settings");
+        bar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        bar.autocorrectionType = UITextAutocorrectionTypeNo;
+        bar.accessibilityIdentifier = @"twab-settings-search";
+        bar.delegate = self;
+        self.tableView.tableHeaderView = bar;
+    }
+    if (self.proxyEnabled && self.page == TWABPageAdBlock && !self.indexing) [self refreshProxyStatus];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.flashPath) return;
+    NSIndexPath *path = self.flashPath;
+    self.flashPath = nil;
+    [self flashRow:path];
+}
+
+#pragma mark - Search
+
+// Every row of every page, read from the pages themselves: title, searchable
+// text (its description and English name too), and where it is.
+- (NSArray<NSDictionary *> *)buildSearchIndex {
+    NSArray *pages = @[@(TWABPageAdBlock), @(TWABPageChat), @(TWABPagePlayback), @(-1), @(TWABPageDeclutter),
+                       @(TWABPageCommunity), @(TWABPageGeneral), @(TWABPageMain)];
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    for (NSNumber *p in pages) {
+        NSInteger page = p.integerValue;
+        NSString *where = page == TWABPageAdBlock ? twab_categoryTitle(0) : page == TWABPageChat ? twab_categoryTitle(1)
+            : page == TWABPagePlayback ? twab_categoryTitle(2) : page == -1 ? twab_categoryTitle(3)
+            : page == TWABPageDeclutter ? twab_categoryTitle(4) : page == TWABPageGeneral ? twab_categoryTitle(5)
+            : page == TWABPageCommunity ? LOC(@"settings.hidecommunity.short", @"Community Highlights")
+            : LOC(@"settings.section.tools", @"Tools");
+        NSArray<NSArray *> *rows = [self rowTextsOfPage:page];
+        twab_locEnglish = YES;
+        NSArray<NSArray *> *english = [self rowTextsOfPage:page];
+        twab_locEnglish = NO;
+        for (NSUInteger i = 0; i < rows.count; i++) {
+            NSArray *r = rows[i], *e = i < english.count ? english[i] : r;
+            [out addObject:@{@"title": r[0], @"names": [NSString stringWithFormat:@"%@ %@", r[0], e[0]],
+                             @"all": [NSString stringWithFormat:@"%@ %@ %@ %@ %@", r[0], r[1], e[0], e[1], where],
+                             @"where": where, @"page": p, @"path": r[2]}];
+        }
+    }
+    return out;
+}
+
+// [title, description, index path] of each row on a page. -1: Past Broadcasts.
+- (NSArray<NSArray *> *)rowTextsOfPage:(NSInteger)page {
+    TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
+    vc.indexing = YES;
+    if (page < 0) vc.vodPage = YES;
+    else vc.page = page;
+    UITableView *tv = vc.tableView;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSInteger s = 0; s < [vc numberOfSectionsInTableView:tv]; s++) {
+        NSInteger logical = [vc logicalSection:s];
+        if (page == TWABPageMain && logical != 7) continue;  // the category rows are the pages themselves
+        for (NSInteger r = 0; r < [vc tableView:tv numberOfRowsInSection:s]; r++) {
+            if (page == TWABPageAdBlock && logical == 1 && [vc proxyIndexForRow:r] >= 0) continue;  // your servers
+            NSIndexPath *path = [NSIndexPath indexPathForRow:r inSection:s];
+            UITableViewCell *cell = [vc tableView:tv cellForRowAtIndexPath:path];
+            NSString *title = nil, *sub = nil;
+            if ([cell respondsToSelector:@selector(contentConfiguration)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                UIListContentConfiguration *cfg = (UIListContentConfiguration *)cell.contentConfiguration;
+                if ([cfg isKindOfClass:NSClassFromString(@"UIListContentConfiguration")]) {
+                    title = cfg.text;
+                    sub = cfg.secondaryText ?: cfg.secondaryAttributedText.string;
+                }
+#pragma clang diagnostic pop
+            } else {
+                title = cell.textLabel.text;
+                sub = cell.detailTextLabel.text;
+            }
+            if (title.length) [out addObject:@[title, sub ?: @"", path]];
+        }
+    }
+    return out;
+}
+
+// Every word typed has to be somewhere in the row; rows with them in the
+// name come first.
+- (void)updateSearch {
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    for (NSString *w in [self.searchText componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+        if (w.length) [words addObject:w];
+    NSMutableArray *named = [NSMutableArray array], *described = [NSMutableArray array];
+    for (NSDictionary *e in words.count ? self.searchIndex : @[]) {
+        BOOL inName = YES, inAll = YES;
+        for (NSString *w in words) {
+            if (![e[@"names"] localizedStandardContainsString:w]) inName = NO;
+            if (![e[@"all"] localizedStandardContainsString:w]) { inAll = NO; break; }
+        }
+        if (inAll) [(inName ? named : described) addObject:e];
+    }
+    self.searchHits = [named arrayByAddingObjectsFromArray:described];
+    [self.tableView reloadData];
+}
+
+- (BOOL)searching {
+    return !self.vodPage && self.page == TWABPageMain &&
+           [self.searchText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length;
+}
+
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)bar {
+    self.searchIndex = [self buildSearchIndex];  // fresh: some rows come and go with a switch
+}
+
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
+    self.searchText = text;
+    [self updateSearch];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar { [bar resignFirstResponder]; }
+
+- (UITableViewCell *)searchHitCell:(NSInteger)row {
+    if (row < (NSInteger)self.searchHits.count)
+        return [self navCellWithTitle:self.searchHits[row][@"title"] subtitle:self.searchHits[row][@"where"] symbol:nil];
+    UITableViewCell *cell = [self navCellWithTitle:LOC(@"settings.search.none", @"No settings found") subtitle:nil symbol:nil];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)openSearchHit:(NSInteger)row {
+    if (row >= (NSInteger)self.searchHits.count) return;
+    NSDictionary *hit = self.searchHits[row];
+    NSInteger page = [hit[@"page"] integerValue];
+    UISearchBar *bar = (UISearchBar *)self.tableView.tableHeaderView;
+    [bar resignFirstResponder];
+    if (page == TWABPageMain) {  // Tools: on this page, under the search
+        if ([bar isKindOfClass:UISearchBar.class]) bar.text = @"";
+        self.searchText = nil;
+        [self updateSearch];
+        [self flashRow:hit[@"path"]];
+        return;
+    }
+    TWABSettingsVC *vc = [TWABSettingsVC settingsVC];
+    if (page < 0) vc.vodPage = YES;
+    else vc.page = page;
+    vc.title = hit[@"where"];
+    vc.flashPath = hit[@"path"];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)flashRow:(NSIndexPath *)path {
+    UITableView *tv = self.tableView;
+    if (path.section >= tv.numberOfSections || path.row >= [tv numberOfRowsInSection:path.section]) return;
+    [tv scrollToRowAtIndexPath:path atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+    [tv layoutIfNeeded];
+    UITableViewCell *cell = [tv cellForRowAtIndexPath:path];
+    if (!cell) return;
+    UIView *glow = [[UIView alloc] initWithFrame:cell.bounds];
+    glow.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    glow.userInteractionEnabled = NO;
+    glow.backgroundColor = [UIColor colorWithRed:0.57 green:0.27 blue:1.0 alpha:0.3];
+    [cell addSubview:glow];
+    [UIView animateWithDuration:1.2 delay:0.6 options:UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ glow.alpha = 0; } completion:^(BOOL _) { [glow removeFromSuperview]; }];
 }
 
 #pragma mark - UITableViewDataSource
@@ -208,6 +380,7 @@ typedef NS_ENUM(NSInteger, TWABSettingsPage) {
 //   7: Tools: export / import
 //   8: version footer (no rows)
 //   9: Community Highlights switch + its sub-options (own page)
+//  10: search results (main list, while something is typed)
 // Pages show these via pageLayout (Chat, Playback and General pick rows).
 
 static NSArray<NSNumber *> *twab_qualityOptions(BOOL cellular) {
@@ -234,7 +407,6 @@ static NSString *twab_qualityTitle(NSInteger value, BOOL cellular) {
 // untitled section; "*" = the Default section). name: its label in the menu.
 // symbol: its SF Symbol.
 typedef struct {
-    const char *title;
     const char *group;
     const char *name;
     const char *symbol;
@@ -242,16 +414,33 @@ typedef struct {
     NSInteger subTabIndex;
 } TWABLaunchOpt;
 static const TWABLaunchOpt kLaunchOpts[] = {
-    { "Default",                "*",      "Twitch Default", "iphone",                        -1, -1 },
-    { "Home → Following",       "Home",   "Following",      "heart",                          0,  0 },
-    { "Home → Live",            "Home",   "Live",           "dot.radiowaves.left.and.right",  0,  1 },
-    { "Home → Clips",           "Home",   "Clips",          "film",                           0,  2 },
-    { "Browse → Categories",    "Browse", "Categories",     "square.grid.2x2",                1,  0 },
-    { "Browse → Live Channels", "Browse", "Live Channels",  "play.tv",                        1,  1 },
-    { "Activity",               "",       "Activity",       "bell",                           3, -1 },
-    { "Profile",                "",       "Profile",        "person.crop.circle",             4, -1 },
+    { "*",      "Twitch Default", "iphone",                        -1, -1 },
+    { "Home",   "Following",      "heart",                          0,  0 },
+    { "Home",   "Live",           "dot.radiowaves.left.and.right",  0,  1 },
+    { "Home",   "Clips",          "film",                           0,  2 },
+    { "Browse", "Categories",     "square.grid.2x2",                1,  0 },
+    { "Browse", "Live Channels",  "play.tv",                        1,  1 },
+    { "",       "Activity",       "bell",                           3, -1 },
+    { "",       "Profile",        "person.crop.circle",             4, -1 },
 };
 #define TWAB_LAUNCH_OPT_COUNT (sizeof(kLaunchOpts) / sizeof(kLaunchOpts[0]))
+
+// A group or name from kLaunchOpts, in the app's language.
+static NSString *twab_launchText(const char *english) {
+    NSDictionary *d = @{
+        @"Twitch Default" : LOC(@"settings.launch.opt.default", @"Twitch Default"),
+        @"Home"           : LOC(@"settings.launch.opt.home", @"Home"),
+        @"Browse"         : LOC(@"settings.launch.opt.browse", @"Browse"),
+        @"Following"      : LOC(@"settings.launch.opt.following", @"Following"),
+        @"Live"           : LOC(@"settings.launch.opt.live", @"Live"),
+        @"Clips"          : LOC(@"settings.launch.opt.clips", @"Clips"),
+        @"Categories"     : LOC(@"settings.launch.opt.categories", @"Categories"),
+        @"Live Channels"  : LOC(@"settings.launch.opt.livechannels", @"Live Channels"),
+        @"Activity"       : LOC(@"settings.launch.opt.activity", @"Activity"),
+        @"Profile"        : LOC(@"settings.launch.opt.profile", @"Profile"),
+    };
+    return d[@(english)] ?: @(english);
+}
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return (NSInteger)[self pageLayout].count;
@@ -279,6 +468,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case 9: return (NSInteger)[self declutterRowsForSection:section].count;
         case 7: return 3;  // Tools: export, import, send logs
         case 8: return 0;  // version footer only
+        case 10: return MAX(1, (NSInteger)self.searchHits.count);
         default: return 0;
     }
 }
@@ -330,7 +520,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @9, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
-                     @{@"s": @2, @"rows": @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @8] : @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
@@ -342,6 +532,7 @@ static const TWABLaunchOpt kLaunchOpts[] = {
         case TWABPageCommunity:
             return @[@{@"s": @9, @"title": none}];
         default:
+            if ([self searching]) return @[@{@"s": @10, @"title": none}];
             return @[@{@"s": @0, @"title": none}, @{@"s": @7, @"title": none}, @{@"s": @8}];
     }
 }
@@ -516,6 +707,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
          cellForRowAtIndexPath:(NSIndexPath *)shownPath {
     NSIndexPath *indexPath = [self logicalPath:shownPath];
     if (self.vodPage) return [self vodFeatureCell:indexPath.row];
+    if (indexPath.section == 10) return [self searchHitCell:indexPath.row];
     if (self.page == TWABPageMain && indexPath.section == 0) return [self categoryCellForRow:indexPath.row];
     switch (indexPath.section) {
         case 0:
@@ -582,6 +774,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                              on:[tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]
                                          action:@selector(keepDeletedSwitchChanged:)
                                      identifier:@"KeepDeletedSwitch"];
+            if (indexPath.row == 14) return [self deletedStyleCell];
             if (indexPath.row == 3) return [self emoteSizeCell];
             if (indexPath.row == 4) return [self textSizeCell];
             if (indexPath.row == 5)
@@ -693,9 +886,9 @@ static const NSInteger kTWABMenuOverlayTag = 0x74776d31;
 // What the row shows on the right: "Home · Live", "Activity", "Twitch Default".
 static NSString *twab_launchOptLabel(NSUInteger i) {
     const TWABLaunchOpt *o = &kLaunchOpts[i];
-    NSString *name = [NSString stringWithUTF8String:o->name];
+    NSString *name = twab_launchText(o->name);
     if (o->group[0] == '\0' || o->group[0] == '*') return name;
-    return [NSString stringWithFormat:@"%s · %@", o->group, name];
+    return [NSString stringWithFormat:@"%@ · %@", twab_launchText(o->group), name];
 }
 
 // The row's value plus an up/down chevron, like iOS Settings' pop-up rows
@@ -831,14 +1024,14 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
     for (NSUInteger i = 0; i <= TWAB_LAUNCH_OPT_COUNT; i++) {
         BOOL flush = i == TWAB_LAUNCH_OPT_COUNT || (group && strcmp(group, kLaunchOpts[i].group) != 0);
         if (flush && items.count) {
-            NSString *header = (group[0] == '\0' || group[0] == '*') ? @"" : [NSString stringWithUTF8String:group];
+            NSString *header = (group[0] == '\0' || group[0] == '*') ? @"" : twab_launchText(group);
             [sections addObject:[UIMenu menuWithTitle:header image:nil identifier:nil
                                               options:UIMenuOptionsDisplayInline children:items]];
             items = [NSMutableArray array];
         }
         if (i == TWAB_LAUNCH_OPT_COUNT) break;
         group = kLaunchOpts[i].group;
-        UIAction *a = [UIAction actionWithTitle:[NSString stringWithUTF8String:kLaunchOpts[i].name]
+        UIAction *a = [UIAction actionWithTitle:twab_launchText(kLaunchOpts[i].name)
                                           image:[UIImage systemImageNamed:[NSString stringWithUTF8String:kLaunchOpts[i].symbol]]
                                      identifier:nil
                                         handler:^(__kindof UIAction *_) {
@@ -882,6 +1075,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)shownPath {
     [tableView deselectRowAtIndexPath:shownPath animated:YES];
     NSIndexPath *indexPath = [self logicalPath:shownPath];
+    if (indexPath.section == 10) { [self openSearchHit:indexPath.row]; return; }
     if (!self.vodPage && self.page == TWABPageMain && indexPath.section == 0) {
         static const NSInteger pages[] = {TWABPageAdBlock, TWABPageChat, TWABPagePlayback, -1,
                                           TWABPageDeclutter, TWABPageGeneral};
@@ -931,6 +1125,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         ![UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
         if (indexPath.row == 3) { [self stepScaleForKey:TWABKeyChatEmoteScale]; return; }
         if (indexPath.row == 4) { [self stepScaleForKey:TWABKeyChatTextScale]; return; }
+        if (indexPath.row == 14) { [self setDeletedStyle:[tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1 ? 0 : 1]; return; }
     }
     if (indexPath.section == 2 && indexPath.row == 7) {
         [self reloadEmotesTapped:[tableView cellForRowAtIndexPath:shownPath]];
@@ -988,7 +1183,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
                   preferredStyle:UIAlertControllerStyleActionSheet];
     NSUInteger current = [self currentLaunchOptIndex];
     for (NSUInteger i = 0; i < TWAB_LAUNCH_OPT_COUNT; i++) {
-        NSString *title = [NSString stringWithUTF8String:kLaunchOpts[i].title];
+        NSString *title = twab_launchOptLabel(i);
         if (i == current) title = [@"✓  " stringByAppendingString:title];
         NSInteger tab = kLaunchOpts[i].tabIndex;
         NSInteger sub = kLaunchOpts[i].subTabIndex;
@@ -1426,8 +1621,8 @@ static BOOL twab_hasDeferredMenus(void) {
 #pragma clang diagnostic pop
     }
     NSString *value = channels.count == 0 ? LOC(@"settings.whitelist.none", @"None")
-                    : channels.count == 1 ? @"1 channel"
-                                          : [NSString stringWithFormat:@"%lu channels", (unsigned long)channels.count];
+                    : channels.count == 1 ? LOC(@"settings.whitelist.one", @"1 channel")
+                                          : [NSString stringWithFormat:LOC(@"settings.whitelist.many", @"%lu channels"), (unsigned long)channels.count];
     [self twab_setDisclosureValue:value onCell:cell];
     return cell;
 }
@@ -1629,7 +1824,7 @@ static BOOL twab_hasDeferredMenus(void) {
         UIView *wrap = [[UIView alloc] init];
 
         UIButton *kofi = [UIButton buttonWithType:UIButtonTypeSystem];
-        [kofi setTitle:@"☕ Support the Developer" forState:UIControlStateNormal];
+        [kofi setTitle:LOC(@"settings.support", @"☕ Support the Developer") forState:UIControlStateNormal];
         kofi.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
         [kofi setTitleColor:[UIColor colorWithRed:1.0 green:0.6 blue:0.2 alpha:1.0] forState:UIControlStateNormal];
         [kofi addTarget:self action:@selector(openKofi) forControlEvents:UIControlEventTouchUpInside];
@@ -1727,9 +1922,10 @@ static BOOL twab_hasDeferredMenus(void) {
 // (always last).
 // Rows 8 and 9 are Remove Chat Delay and 7TV Name Paints; Reload Emotes stays at row 7.
 // Rows 10-12: the viewer card's three timeout lengths (issue #38); 13: the
-// one-tap Timeout button (Mod View).
+// one-tap Timeout button (Mod View). 14: Deleted Message Style, shown while
+// Keep Deleted Messages is on.
 - (NSInteger)chatRowCount {
-    return 14;
+    return 15;
 }
 
 extern NSArray<NSNumber *> *twab_timeoutChoices(void);
@@ -1807,7 +2003,7 @@ extern NSInteger twab_parseTimeout(NSString *text);
             UIAlertController *bad = [UIAlertController alertControllerWithTitle:LOC(@"settings.timeout.bad", @"Couldn't read that length")
                 message:LOC(@"settings.timeout.custom.desc", @"Type a length up to 2 weeks, like 90s, 15m, 3h, 2d or 1w.")
                 preferredStyle:UIAlertControllerStyleAlert];
-            [bad addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [bad addAction:[UIAlertAction actionWithTitle:LOC(@"settings.ok", @"OK") style:UIAlertActionStyleDefault handler:nil]];
             [weakSelf presentViewController:bad animated:YES completion:nil];
             return;
         }
@@ -1901,7 +2097,7 @@ static NSString *twab_storageTitle(NSInteger mb) {
     if ([name isEqualToString:@"pinned"])
         return [self switchCellWithTitle:LOC(@"settings.hidepinnedmessages.title", @"Pinned Messages") subtitle:LOC(@"settings.hidepinnedmessages.desc", @"Hide mod-pinned messages above chat.") on:[tweakDefaults boolForKey:TWABKeyHidePinnedMessages] action:@selector(hidePinnedMessagesSwitchChanged:) identifier:@"HidePinnedMessagesSwitch"];
     if ([name isEqualToString:@"hypetrains"])
-        return [self switchCellWithTitle:LOC(@"settings.hidehypetrains.title", @"Hype Trains") subtitle:LOC(@"settings.hidehypetrains.desc", @"Hide hype train banners above chat.") on:[tweakDefaults boolForKey:TWABKeyHideHypeTrains] action:@selector(hideHypeTrainsSwitchChanged:) identifier:@"HideHypeTrainsSwitch"];
+        return [self switchCellWithTitle:LOC(@"settings.hidehypetrains.title", @"Hype Trains") subtitle:LOC(@"settings.hidehypetrains.desc", @"Hide hype train and Bonus Round banners above chat.") on:[tweakDefaults boolForKey:TWABKeyHideHypeTrains] action:@selector(hideHypeTrainsSwitchChanged:) identifier:@"HideHypeTrainsSwitch"];
     if ([name isEqualToString:@"predictions"])
         return [self switchCellWithTitle:LOC(@"settings.hidepredictions.title", @"Predictions") subtitle:LOC(@"settings.hidepredictions.desc", @"Hide prediction banners above chat.") on:[tweakDefaults boolForKey:TWABKeyHidePredictions] action:@selector(hidePredictionsSwitchChanged:) identifier:@"HidePredictionsSwitch"];
     if ([name isEqualToString:@"polls"])
@@ -1922,7 +2118,16 @@ static NSString *twab_storageTitle(NSInteger mb) {
 }
 
 - (void)keepDeletedSwitchChanged:(UISwitch *)sw {
+    // The style row under it is there only while this is on.
+    NSIndexPath *style = [self pathForRow:14 section:2];
     [tweakDefaults setBool:sw.on forKey:TWABKeyKeepDeletedMessages];
+    twab_delRedraw();
+    if (sw.on && !style) {
+        style = [self pathForRow:14 section:2];
+        if (style) [self.tableView insertRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
+    } else if (!sw.on && style) {
+        [self.tableView deleteRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
+    }
 }
 
 - (void)removeChatDelaySwitchChanged:(UISwitch *)sw {
@@ -2135,7 +2340,56 @@ static NSString *twab_storageTitle(NSInteger mb) {
     return cell;
 }
 
-static const char *kChatScaleTitles[] = { "Default", "Large", "Extra Large" };
+static NSString *twab_deletedStyleTitle(NSInteger style) {
+    return style == 1 ? LOC(@"settings.deletedstyle.faded", @"Crossed Out")
+                      : LOC(@"settings.deletedstyle.red", @"Red Highlight");
+}
+
+- (void)setDeletedStyle:(NSInteger)style {
+    [tweakDefaults setInteger:style forKey:TWABKeyDeletedStyle];
+    twab_delRedraw();
+    [self.tableView reloadSections:[self sectionSet:2] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+// Deleted Message Style: a menu row like Default Quality.
+- (UITableViewCell *)deletedStyleCell {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"DeletedStyleCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DeletedStyleCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    [self twab_styleCell:cell
+                   title:LOC(@"settings.deletedstyle.title", @"Deleted Message Style")
+                subtitle:LOC(@"settings.deletedstyle.desc", @"How deleted messages stand out in chat.")
+                   color:nil titleColor:nil];
+    NSInteger current = [tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1 ? 1 : 0;
+    id menu = nil;
+    if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        NSMutableArray *items = [NSMutableArray array];
+        __weak typeof(self) weakSelf = self;
+        for (NSInteger i = 0; i < 2; i++) {
+            UIAction *a = [UIAction actionWithTitle:twab_deletedStyleTitle(i)
+                                              image:[UIImage systemImageNamed:i ? @"strikethrough" : @"highlighter"]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction *_) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf setDeletedStyle:i]; });
+            }];
+            a.state = i == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [items addObject:a];
+        }
+        menu = [UIMenu menuWithTitle:@"" children:items];
+#pragma clang diagnostic pop
+    }
+    [self twab_setMenu:menu value:twab_deletedStyleTitle(current) onCell:cell];
+    return cell;
+}
+
+static NSString *twab_scaleTitle(NSInteger i) {
+    return i == 2 ? LOC(@"settings.scale.xlarge", @"Extra Large")
+         : i == 1 ? LOC(@"settings.scale.large", @"Large") : LOC(@"settings.scale.default", @"Default");
+}
 // Emote Size stops at Large: Extra Large emotes spilled over the lines around them.
 static NSInteger twab_scaleOptionCount(NSString *key) {
     return [key isEqualToString:TWABKeyChatEmoteScale] ? 2 : 3;
@@ -2162,7 +2416,7 @@ static NSInteger twab_scaleOptionCount(NSString *key) {
         NSMutableArray *items = [NSMutableArray array];
         __weak typeof(self) weakSelf = self;
         for (NSInteger i = 0; i < count; i++) {
-            UIAction *a = [UIAction actionWithTitle:[NSString stringWithUTF8String:kChatScaleTitles[i]]
+            UIAction *a = [UIAction actionWithTitle:twab_scaleTitle(i)
                                               image:[UIImage systemImageNamed:symbols[i]]
                                          identifier:nil
                                             handler:^(__kindof UIAction *_) {
@@ -2178,7 +2432,7 @@ static NSInteger twab_scaleOptionCount(NSString *key) {
         menu = [UIMenu menuWithTitle:@"" children:items];
 #pragma clang diagnostic pop
     }
-    [self twab_setMenu:menu value:[NSString stringWithUTF8String:kChatScaleTitles[current]] onCell:cell];
+    [self twab_setMenu:menu value:twab_scaleTitle(current) onCell:cell];
     return cell;
 }
 
@@ -2214,7 +2468,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import "JSONDig.h"
 #import <Foundation/Foundation.h>
@@ -299,6 +300,7 @@ static NSString *twab_usherVodId(NSURLRequest *request) {
 // As the player asks usher for a VOD, start rebuilding in the background so the
 // reconstruction is ready if usher refuses.
 void twab_subVodPrefetch(NSURLRequest *request) {
+    TWAB_PERF("subVodPrefetch");
     if (![tweakDefaults boolForKey:TWABKeySubOnlyVODs]) return;
     NSString *vodId = twab_usherVodId(request);
     if (vodId) twab_vodReconstruct(vodId);
@@ -372,6 +374,7 @@ NSURLRequest *twab_subVodRewriteRequest(NSURLRequest *request) {
 
 // Both response rewrites, for a delivery hook to wrap its data with.
 NSData *twab_subVodApply(NSData *data, NSURLRequest *request) {
+    TWAB_PERF("subVodApply");
     if (!request || ![tweakDefaults boolForKey:TWABKeySubOnlyVODs]) return data;
     return twab_subVodRewriteMediaPlaylist(twab_subVodRewriteResponse(data, request), request);
 }

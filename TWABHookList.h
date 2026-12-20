@@ -71,8 +71,13 @@ static const TWABHookEntry twab_hookList[] = {
     {"RCTHTTPRequestHandler", "URLSession:dataTask:didReceiveData:", '-', "", "Tweak.x"},
     {"RCTHTTPRequestHandler", "URLSession:task:didCompleteWithError:", '-', "", "Tweak.x"},
     {"NSLayoutManager", "drawGlyphsForGlyphRange:atPoint:", '-', "", "Tweak.x"},
+    {"RCTParagraphTextView", "drawRect:", '-', "", "Tweak.x"},
     {"RCTTextLayoutManager", "_nsAttributedStringFromAttributedString:", '-', "", "Tweak.x"},
+    {"RCTParagraphComponentView", "layoutSubviews", '-', "", "Tweak.x"},
+    {"RCTParagraphComponentView", "prepareForRecycle", '-', "", "Tweak.x"},
     {"RCTParagraphComponentView", "accessibilityLabel", '-', "", "Tweak.x"},
+    {"RCTModalHostViewComponentView", "hitTest:withEvent:", '-', "", "Tweak.x"},
+    {"RCTModalHostViewComponentView", "presentViewController:animated:completion:", '-', "", "Tweak.x"},
     {"RCTViewComponentView", "setAccessibilityIdentifier:", '-', "", "Tweak.x"},
     {"RCTViewComponentView", "updateLayoutMetrics:oldLayoutMetrics:", '-', "", "Tweak.x"},
     {"RCTViewComponentView", "updateProps:oldProps:", '-', "", "Tweak.x"},
@@ -143,12 +148,14 @@ static const TWABHookEntry twab_hookList[] = {
 static const unsigned twab_hookCount = sizeof(twab_hookList) / sizeof(twab_hookList[0]);
 
 static const char *const twab_gqlDeps[] = {
+    "BonusRound2026PromoTrain",
     "CampaignTopSupporters",
     "ChangeUsername",
     "ChannelDropsCampaigns",
     "ChannelLeaderboards",
     "ChannelProfileShell",
     "ChannelProfileVideos",
+    "ChannelSkins",
     "ChatEmoteSets",
     "ClaimCommunityPoints",
     "CommunityChallengeGoals",

@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import "JSONDig.h"
 #import "NSData+TwitchAdBlock.h"
@@ -65,18 +66,31 @@ static void twab_logStrip(NSString *typename) {
     os_log(OS_LOG_DEFAULT, "[TWAB-Strip] removed typename=%{public}@", typename);
 }
 
-static void twab_logSuspect(NSString *typename, NSString *opName, BOOL filtered) {
+// Where in the answer the walk is: one link per level, on the stack, so it costs
+// nothing until a line is logged. A list adds no link.
+typedef struct TWABPath {
+    const struct TWABPath *up;
+    __unsafe_unretained NSString *key;
+} TWABPath;
+
+static NSString *twab_pathString(const TWABPath *path) {
+    NSMutableArray *keys = [NSMutableArray array];
+    for (; path && keys.count < 12; path = path->up) [keys insertObject:path->key atIndex:0];
+    return keys.count ? [keys componentsJoinedByString:@"."] : @"top";
+}
+
+static void twab_logSuspect(NSString *typename, NSString *opName, const TWABPath *path, BOOL filtered) {
     static NSMutableSet *seen;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
     NSString *key = [NSString stringWithFormat:@"%@|%@", opName ?: @"?", typename];
     @synchronized (seen) {
-        if ([seen containsObject:key]) return;
+        if ([seen containsObject:key] || seen.count >= 150) return;
         [seen addObject:key];
     }
     os_log(OS_LOG_DEFAULT,
-        "[TWAB-Ad] suspect typename=%{public}@ op=%{public}@ filtered=%d",
-        typename, opName ?: @"?", filtered);
+        "[TWAB-Ad] suspect typename=%{public}@ op=%{public}@ at=%{public}@ filtered=%d",
+        typename, opName ?: @"?", twab_pathString(path), filtered);
 }
 
 // Returns YES if the typename is a candidate for ad-surface diagnostic
@@ -95,14 +109,14 @@ static BOOL twab_isSuspectTypename(NSString *typename) {
 // and its `promoDisplay` a PromotionDisplay. Native Apollo fails the whole
 // response when a requested key is missing, which broke profiles (issue #28).
 static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
-                             NSString *opName, BOOL *dirty) {
+                             NSString *opName, const TWABPath *path, BOOL *dirty) {
     if ([obj isKindOfClass:NSMutableDictionary.class]) {
         NSMutableDictionary *d = obj;
         // Log this dict's own typename if suspect (single pass — was a
         // separate scan walk previously).
         NSString *ownType = d[@"__typename"];
         if ([ownType isKindOfClass:NSString.class] && twab_isSuspectTypename(ownType)) {
-            twab_logSuspect(ownType, opName, [arraySet containsObject:ownType]);
+            twab_logSuspect(ownType, opName, path, [arraySet containsObject:ownType]);
         }
         NSMutableArray *toRemove = nil;
         for (NSString *key in d) {
@@ -116,7 +130,8 @@ static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
                     continue;  // skip recursion into a doomed subtree
                 }
             }
-            twab_processTree(val, arraySet, nil, opName, dirty);
+            TWABPath here = {path, key};
+            twab_processTree(val, arraySet, nil, opName, &here, dirty);
         }
         if (toRemove.count > 0) {
             *dirty = YES;
@@ -155,7 +170,7 @@ static void twab_processTree(id obj, NSSet *arraySet, NSSet *fieldSet,
                 [toRemove addIndex:i];
                 continue;
             }
-            twab_processTree(val, arraySet, nil, opName, dirty);
+            twab_processTree(val, arraySet, nil, opName, path, dirty);
         }
         if (toRemove) {
             *dirty = YES;
@@ -269,7 +284,10 @@ static void twab_denyStoryAccess(NSMutableDictionary *data, NSString *opName, BO
 static NSString *twab_highlightSettingForOp(NSString *opName) {
     if ([opName isEqualToString:@"GetPinnedChat"])
         return TWABKeyHidePinnedMessages;
-    if ([opName isEqualToString:@"GetOngoingHypeTrain"])
+    // Bonus Round (32.5): a sponsored gift train in the leaderboard's place,
+    // loaded from the channel's hypeTrain.promoExecution (issue #39).
+    if ([opName isEqualToString:@"GetOngoingHypeTrain"] ||
+        [opName isEqualToString:@"BonusRound2026PromoTrain"])
         return TWABKeyHideHypeTrains;
     if ([opName isEqualToString:@"GetActivePrediction"])
         return TWABKeyHidePredictions;
@@ -486,7 +504,7 @@ id twab_stripPreloadFeedAds(id result, NSUInteger depth) {
         id tree = copy ? [NSJSONSerialization JSONObjectWithData:copy options:NSJSONReadingMutableContainers error:nil] : nil;
         if (!tree) return result;
         BOOL dirty = NO;
-        twab_processTree(tree, twab_arrayAdTypenames(), [NSSet set], @"feedPreload", &dirty);
+        twab_processTree(tree, twab_arrayAdTypenames(), [NSSet set], @"feedPreload", NULL, &dirty);
         if ([tree isKindOfClass:NSMutableDictionary.class]) {
             NSMutableDictionary *dict = tree;
             for (NSString *key in dict.allKeys) {
@@ -501,6 +519,7 @@ id twab_stripPreloadFeedAds(id result, NSUInteger depth) {
 @implementation NSData (TwitchAdBlock)
 
 - (NSData *)twab_requestDataForRequest:(NSURLRequest *)request {
+    TWAB_PERF("requestDataForRequest");
     if (!request) return self;
     if (![request.URL.host isEqualToString:@"gql.twitch.tv"] ||
         ![request.URL.path isEqualToString:@"/gql"])
@@ -658,6 +677,7 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
 }
 
 - (NSData *)twab_responseDataForRequest:(NSURLRequest *)request {
+    TWAB_PERF("responseDataForRequest");
     if (!request) return self;
     if (![request.URL.host isEqualToString:@"gql.twitch.tv"] ||
         ![request.URL.path isEqualToString:@"/gql"])
@@ -767,12 +787,29 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
         NSMutableDictionary *op = ops[i];
         if ([op isKindOfClass:NSMutableDictionary.class] && twab_isBellOperation(twab_responseOperationName(op, request, i)))
             twab_fixBellState(op[@"data"], 0, &dirty);
+        // How Twitch shows deleted messages to moderators (Keep Deleted Messages).
+        if ([op isKindOfClass:NSDictionary.class] &&
+            [twab_responseOperationName(op, request, i) isEqualToString:@"ChatUISettings"]) {
+            extern void twab_deletedSetting(id data);
+            twab_deletedSetting(op[@"data"]);
+        }
         // 7TV/BTTV/FFZ emotes in the chat history shown when chat opens.
         if ([op isKindOfClass:NSMutableDictionary.class] &&
             [twab_responseOperationName(op, request, i) isEqualToString:@"ChatHistory"]) {
             extern BOOL twab_injectHistoryEmotes(id data);
             if (twab_injectHistoryEmotes(op[@"data"])) dirty = YES;
+            extern BOOL twab_deletedNumberHistory(id data);
+            if (twab_deletedNumberHistory(op[@"data"])) dirty = YES;
         }
+#ifdef TWAB_FREEZELOG
+        if ([op isKindOfClass:NSDictionary.class] &&
+            [twab_responseOperationName(op, request, i) isEqualToString:@"DeleteChatMessage"]) {
+            extern void twab_freezeNote(NSString *what);
+            id data = [op[@"data"] isKindOfClass:NSDictionary.class] ? op[@"data"][@"deleteChatMessage"] : nil;
+            twab_freezeNote([NSString stringWithFormat:@"delete answered by Twitch: %@",
+                             [data isKindOfClass:NSDictionary.class] ? data[@"responseCode"] : op[@"errors"] ? @"error" : @"?"]);
+        }
+#endif
         // Issue #33: what the server says to a timeout/ban.
         if ([op isKindOfClass:NSDictionary.class] &&
             [twab_responseOperationName(op, request, i) isEqualToString:@"BanUserFromChatRoom"]) {
@@ -803,7 +840,55 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
         // unless turboStatus.hasActiveTurbo, so the button is never created.
         if (hideAdFree && twab_isTurboStatusOperation(opName))
             twab_markTurboActive(op[@"data"], 0, &dirty);
-        if (adBlock) twab_processTree(op[@"data"], arraySet, fieldSet, op[@"operationName"], &dirty);
+#ifdef TWAB_TEST_SERVER
+        // tools/apptest: no channel may have one today. "show" leaves a made-up
+        // campaign in, "hide" lets the code below remove it.
+        NSString *testStrip = [tweakDefaults stringForKey:@"TWTestSponsorStrip"];
+        if (testStrip.length && [opName isEqualToString:@"ChannelSkins"]) {
+            NSMutableDictionary *channel = twab_dig(op, @[@"data", @"channel"]);
+            if ([channel isKindOfClass:NSMutableDictionary.class]) {
+                NSString *pic = @"https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0";
+                NSDictionary *image = @{@"__typename": @"SponsorshipImageAsset", @"lightModeURL": pic, @"darkModeURL": pic};
+                NSDictionary *signals = @{@"__typename": @"SponsorshipSelectionSignals", @"isShownBasedOffUserDsaContext": @NO,
+                                          @"isShownBasedOffUserDsaLocation": @NO, @"dsaPastActivity": @NO};
+                NSDictionary *made = @{@"__typename": @"Sponsorships", @"channelSkin": @{
+                    @"__typename": @"ChannelSkin", @"name": @"test", @"campaign": @"test", @"activationProgression": @"test",
+                    @"nextDisableAt": @"2030-01-01T00:00:00Z",
+                    @"adsAudiencePolicy": @{@"__typename": @"AdsAudiencePolicy", @"shouldShowToTurbo": @YES, @"shouldShowToChannelSubscriber": @YES},
+                    @"activation": @{@"__typename": @"SponsorshipActivation", @"id": @"test", @"version": @1},
+                    @"advertiser": @{@"__typename": @"SponsorshipAdvertiser", @"ctaMessage": @"TwitchMods test strip", @"ctaURL": @"https://www.twitch.tv"},
+                    @"placements": @[@{@"__typename": @"SponsorshipPlacement", @"location": @"RIBBON", @"assetPosition": @"LEFT",
+                                       @"backgroundType": @"SOLID_COLOR", @"colorHexCode": @"#1A237E",
+                                       @"iconBackgroundColorHexCode": @"#1A237E", @"imageAsset": image}],
+                    @"campaignInstance": @{@"__typename": @"SponsorshipCampaignInstance", @"id": @"test", @"displayRef": @"", @"clickRef": @"",
+                        @"advertiser": @{@"__typename": @"Advertiser", @"name": @"Test", @"colorHexCode": @"#1A237E", @"imageAsset": image},
+                        @"transparencyInfo": NSNull.null,
+                        @"directSponsorshipTransparency": @{@"__typename": @"DirectSponsorshipTransparency", @"selectionSignals": signals}},
+                }};
+                channel[@"sponsorships"] = [NSJSONSerialization JSONObjectWithData:
+                    [NSJSONSerialization dataWithJSONObject:made options:0 error:nil] options:NSJSONReadingMutableContainers error:nil];
+                dirty = YES;
+                os_log(OS_LOG_DEFAULT, "[TWAB-Test] made-up sponsor strip put in");
+            }
+        }
+#endif
+        if (adBlock) twab_processTree(op[@"data"], arraySet, fieldSet, opName, NULL, &dirty);
+        // The ad strip between the player and chat ("Ad", a round logo, a line of
+        // text; ChannelSkinsRibbon, issue #39). Null is Twitch's "no campaign".
+#ifdef TWAB_TEST_SERVER
+        if (adBlock && ![testStrip isEqualToString:@"show"] && [opName isEqualToString:@"ChannelSkins"]) {
+#else
+        if (adBlock && [opName isEqualToString:@"ChannelSkins"]) {
+#endif
+            NSMutableDictionary *sponsors = twab_dig(op, @[@"data", @"channel", @"sponsorships"]);
+            if ([sponsors isKindOfClass:NSMutableDictionary.class] &&
+                [sponsors[@"channelSkin"] isKindOfClass:NSDictionary.class]) {
+                sponsors[@"channelSkin"] = NSNull.null;
+                dirty = YES;
+                twab_featureWorked(@"hide-sponsor-strip");
+                os_log(OS_LOG_DEFAULT, "[TWAB-Hide] removed the sponsor strip under the player");
+            }
+        }
         if (stripWatchLimit) twab_neutralizeWatchLimits(op[@"data"], &dirty);
         if (hideAdFree && [opName isEqualToString:@"TurboUpsellButton"] &&
             [op[@"data"] isKindOfClass:NSMutableDictionary.class]) {

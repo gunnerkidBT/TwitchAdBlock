@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import <UIKit/UIKit.h>
 #import <os/log.h>
@@ -173,8 +174,10 @@ static void twab_cosFlush(void) {
             if ([badge isKindOfClass:NSString.class]) { e[@"badge"] = badge; twab_cosBadged++; twab_cosFetchBadge(badge); }
             twab_cosUsers[batch[i]] = e;
         }
+        // The first few, then at most one every 5 s.
         static int logs;
-        if (logs++ < 8)
+        static CFAbsoluteTime lastLog;
+        if ((logs++ < 8 || CFAbsoluteTimeGetCurrent() - lastLog > 5) && (lastLog = CFAbsoluteTimeGetCurrent()))
             os_log(OS_LOG_DEFAULT, "[TWAB-7TV] looked up %lu chatters: so far %lu, %lu with a paint, %lu with a badge",
                    (unsigned long)batch.count, (unsigned long)twab_cosAsked, (unsigned long)twab_cosPainted,
                    (unsigned long)twab_cosBadged);
@@ -188,6 +191,7 @@ static void twab_cosFlush(void) {
 
 // From each chat message's tags (Emotes.x).
 void twab_cosmeticsNoteChatter(NSString *displayName, NSString *userId) {
+    TWAB_PERF("cosmeticsNoteChatter");
     if (!displayName.length || !userId.length || !twab_cosmeticsOn()) return;
     NSString *name = displayName.lowercaseString, *uid = [userId copy];
     dispatch_async(twab_cosQueue(), ^{
@@ -213,6 +217,46 @@ void twab_cosmeticsNoteChatter(NSString *displayName, NSString *userId) {
             twab_cosPublishNames();
         }
     });
+}
+
+// VOD chat replay: each page of comments comes ahead of time with its names, and
+// Twitch draws a line once. So the page waits (up to `seconds`) until 7TV has
+// answered for the people in it. Off the main thread only.
+void twab_cosmeticsNoteReplay(NSArray<NSDictionary *> *commenters, NSTimeInterval seconds) {
+    if (!twab_cosmeticsOn()) return;
+    NSMutableSet<NSString *> *ids = [NSMutableSet set];
+    for (NSDictionary *who in commenters) {
+        // The native replay asks for "userID: id name: login", the RN one for id and login.
+        id uid = who[@"userID"] ?: who[@"id"];
+        if ([uid isKindOfClass:NSNumber.class]) uid = [uid stringValue];
+        if (![uid isKindOfClass:NSString.class]) continue;
+        if (![uid length]) continue;
+        [ids addObject:uid];
+        for (NSString *k in @[@"displayName", @"login", @"name"])
+            if ([who[k] isKindOfClass:NSString.class]) twab_cosmeticsNoteChatter(who[k], uid);
+    }
+    static int logs;
+    if (logs++ < 3)
+        os_log(OS_LOG_DEFAULT, "[TWAB-7TV] replay: %lu chatters in %lu comments", (unsigned long)ids.count, (unsigned long)commenters.count);
+    if (!ids.count) return;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + seconds;
+    __block void (^check)(void);
+    void (^look)(void) = ^{
+        for (NSString *uid in ids) {
+            if (twab_cosUsers[uid]) continue;
+            void (^again)(void) = check;
+            if (again && CFAbsoluteTimeGetCurrent() < until)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), twab_cosQueue(), again);
+            else check = nil;
+            return;
+        }
+        check = nil;
+        dispatch_semaphore_signal(done);
+    };
+    check = look;
+    dispatch_async(twab_cosQueue(), look);
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)));
 }
 
 // ─── Drawing ────────────────────────────────────────────────────────────────
@@ -317,6 +361,7 @@ static UIImage *twab_cosPaintImage(NSDictionary *def, CGFloat x, CGSize nameSize
 // Text-layout hook (Tweak.x): a chat line "<badges> ⁨Name⁩: ⁨message⁩" gets the
 // sender's paint as the name's colour.
 NSAttributedString *twab_cosmeticsApply(NSAttributedString *s) {
+    TWAB_PERF("cosmeticsApply");
     if (!twab_cosmeticsOn() || s.length < 4) return s;
     NSDictionary *byName;
     @synchronized (NSNull.null) { byName = twab_cosByName; }
@@ -339,13 +384,24 @@ NSAttributedString *twab_cosmeticsApply(NSAttributedString *s) {
 
     // Badge: room is made before the name (kerning on the character before it,
     // or a first-line indent when the name starts the line) and the picture is
-    // drawn there after the text (twab_cosmeticsDrawBadges). Nothing is added
-    // to the text: Twitch places its own badges and emotes by their position.
+    // drawn there after the text (twab_cosmeticsAfterDraw). Kerning on a Twitch
+    // badge does nothing (it's an attachment), so after one a no-break space
+    // carries it. React Native finds attachments by their attribute, in order,
+    // so one more plain character doesn't move its badges or emotes.
+    // 1.29: Twitch's badges are 18 pt next to 14 pt text.
     if (badge && font) {
-        CGFloat h = round(font.pointSize * 1.15), w = round(h * badge.size.width / fmax(badge.size.height, 1));
+        CGFloat h = round(font.pointSize * 1.29), w = round(h * badge.size.width / fmax(badge.size.height, 1));
         CGFloat room = w + 4;
         NSUInteger before = open.location;  // the invisible mark that opens the name
-        if (before > 0) {
+        if (before > 0 && [str characterAtIndex:before - 1] == 0xFFFC) {
+            NSMutableDictionary *attrs = [[out attributesAtIndex:before effectiveRange:NULL] mutableCopy];
+            [attrs removeObjectForKey:NSAttachmentAttributeName];
+            attrs[NSFontAttributeName] = font;
+            CGFloat space = [@"\u00A0" sizeWithAttributes:@{NSFontAttributeName: font}].width;
+            attrs[NSKernAttributeName] = @(room - space);
+            [out insertAttributedString:[[NSAttributedString alloc] initWithString:@"\u00A0" attributes:attrs] atIndex:before];
+            nameRange.location++;
+        } else if (before > 0) {
             NSNumber *k = [out attribute:NSKernAttributeName atIndex:before - 1 effectiveRange:NULL];
             [out addAttribute:NSKernAttributeName value:@(k.doubleValue + room) range:NSMakeRange(before - 1, 1)];
         } else {
@@ -369,7 +425,7 @@ NSAttributedString *twab_cosmeticsApply(NSAttributedString *s) {
     NSAttributedString *before = [out attributedSubstringFromRange:NSMakeRange(0, nameRange.location)];
     CGFloat x = before.length ? ceil([before boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
                                                           options:NSStringDrawingUsesLineFragmentOrigin context:nil].size.width) : 0;
-    CGSize nameSize = [[s attributedSubstringFromRange:nameRange] boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+    CGSize nameSize = [[out attributedSubstringFromRange:nameRange] boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
                                                                                 options:NSStringDrawingUsesLineFragmentOrigin context:nil].size;
     if (font) nameSize.height = fmax(nameSize.height, font.lineHeight);
     // A little extra on the right: the line's own layout can differ by a point or two.
@@ -398,25 +454,52 @@ NSAttributedString *twab_cosmeticsApply(NSAttributedString *s) {
 
 // After Twitch draws a text view's glyphs (Tweak.x, NSLayoutManager hook): the
 // 7TV badges in the room left before their names.
-static BOOL twab_cosOverpainting;
+static __thread BOOL twab_cosOverpainting;
+
+// The sender's name in a drawn chat line. Live chat: "<badges> ⁨Name⁩: ⁨message⁩".
+// VOD replay, drawn by Twitch's own text code: "<badges> Name: message", or
+// "Name (login): message" when the name isn't in Latin letters.
+static NSRange twab_cosNameIn(NSString *str, BOOL *replay) {
+    NSRange none = NSMakeRange(NSNotFound, 0);
+    *replay = NO;
+    NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
+    NSRange end = [str rangeOfString:sep];
+    if (end.location != NSNotFound) {
+        NSRange open = [str rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0x2068] options:NSBackwardsSearch
+                                    range:NSMakeRange(0, end.location)];
+        if (open.location == NSNotFound) return none;
+        return NSMakeRange(NSMaxRange(open), end.location - NSMaxRange(open));
+    }
+    if ([str rangeOfString:@"\u2069"].location != NSNotFound) return none;
+    NSRange colon = [str rangeOfString:@": "];
+    if (colon.location == NSNotFound || colon.location == 0) return none;
+    NSUInteger start = colon.location;
+    while (start > 0) {
+        unichar c = [str characterAtIndex:start - 1];
+        if (c == ' ' || c == 0x00A0 || c == 0xFFFC || c == 0xFEFF) break;
+        start--;
+    }
+    *replay = YES;
+    return start < colon.location ? NSMakeRange(start, colon.location - start) : none;
+}
 
 // A name laid out before its paint was known: drawn again on top with the
-// paint, only where the name's letters are (a layer with "source in").
+// paint, only where the name's letters are. The painted letters are made in a
+// picture of their own: plain drawInRect: ignores the context's blend mode, so
+// painting straight into Twitch's context covered the name with a solid block.
 static void twab_cosOverpaint(NSLayoutManager *lm, NSRange chars, CGPoint origin, NSTextStorage *ts) {
     NSDictionary *byName;
     @synchronized (NSNull.null) { byName = twab_cosByName; }
     if (!byName.count || !twab_cosmeticsOn()) return;
     NSString *str = ts.string;
-    NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
-    NSRange end = [str rangeOfString:sep];
-    if (end.location == NSNotFound) return;
-    NSRange open = [str rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0x2068] options:NSBackwardsSearch
-                                range:NSMakeRange(0, end.location)];
-    if (open.location == NSNotFound) return;
-    NSRange nameRange = NSMakeRange(NSMaxRange(open), end.location - NSMaxRange(open));
+    BOOL replay = NO;
+    NSRange nameRange = twab_cosNameIn(str, &replay);
     if (!nameRange.length || !NSLocationInRange(nameRange.location, chars)) return;
     if ([ts attribute:@"TWAB7TVPainted" atIndex:nameRange.location effectiveRange:NULL]) return;
-    NSDictionary *def = byName[[str substringWithRange:nameRange].lowercaseString][@"paint"];
+    NSString *name = [str substringWithRange:nameRange].lowercaseString;
+    if (replay && [name hasPrefix:@"("] && [name hasSuffix:@")"])
+        name = [name substringWithRange:NSMakeRange(1, name.length - 2)];
+    NSDictionary *def = byName[name][@"paint"];
     if (!def) return;
     NSRange g = [lm glyphRangeForCharacterRange:nameRange actualCharacterRange:NULL];
     NSTextContainer *tc = g.length ? [lm textContainerForGlyphAtIndex:g.location effectiveRange:NULL] : nil;
@@ -425,21 +508,30 @@ static void twab_cosOverpaint(NSLayoutManager *lm, NSRange chars, CGPoint origin
     CGRect box = CGRectOffset([lm boundingRectForGlyphRange:g inTextContainer:tc], origin.x, origin.y);
     UIImage *img = twab_cosPaintImage(def, 0, CGSizeMake(ceil(box.size.width) + 2, ceil(box.size.height) + 2));
     if (!img) return;
-    CGContextSaveGState(c);
-    CGContextBeginTransparencyLayerWithRect(c, CGRectInset(box, -2, -2), NULL);
-    twab_cosOverpainting = YES;
-    [lm drawGlyphsForGlyphRange:g atPoint:origin];
-    twab_cosOverpainting = NO;
-    CGContextSetBlendMode(c, kCGBlendModeSourceIn);
-    [img drawInRect:CGRectMake(box.origin.x, box.origin.y, img.size.width, img.size.height)];
-    CGContextEndTransparencyLayer(c);
-    CGContextRestoreGState(c);
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
+    f.opaque = NO;
+    UIImage *letters = [[[UIGraphicsImageRenderer alloc] initWithSize:img.size format:f] imageWithActions:^(UIGraphicsImageRendererContext *rc) {
+        twab_cosOverpainting = YES;
+        [lm drawGlyphsForGlyphRange:g atPoint:CGPointMake(origin.x - box.origin.x, origin.y - box.origin.y)];
+        twab_cosOverpainting = NO;
+        [img drawInRect:CGRectMake(0, 0, img.size.width, img.size.height) blendMode:kCGBlendModeSourceIn alpha:1];
+    }];
+    [letters drawInRect:CGRectMake(box.origin.x, box.origin.y, img.size.width, img.size.height)];
     static int logs;
-    if (logs++ < 3)
+    static CFAbsoluteTime replayLogged;
+    if (replay) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - replayLogged > 5) {
+            replayLogged = now;
+            twab_featureWorked(@"7tv-paint-replay");
+            os_log(OS_LOG_DEFAULT, "[TWAB-7TV] replay name painted with \"%{public}@\" (%.0fx%.0f)", def[@"name"], box.size.width, box.size.height);
+        }
+    } else if (logs++ < 3)
         os_log(OS_LOG_DEFAULT, "[TWAB-7TV] name already on screen painted with \"%{public}@\"", def[@"name"]);
 }
 
 void twab_cosmeticsAfterDraw(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
+    TWAB_PERF("cosmeticsAfterDraw");
     if (twab_cosOverpainting) return;
     NSTextStorage *ts = lm.textStorage;
     if (ts.length < 4) return;
@@ -454,9 +546,12 @@ void twab_cosmeticsAfterDraw(NSLayoutManager *lm, NSRange glyphs, CGPoint origin
         NSTextContainer *tc = [lm textContainerForGlyphAtIndex:g.location effectiveRange:NULL];
         if (!tc) return;
         CGRect glyph = [lm boundingRectForGlyphRange:g inTextContainer:tc];
-        CGRect line = [lm lineFragmentUsedRectForGlyphAtIndex:g.location effectiveRange:NULL];
+        // Centred on the capitals, where Twitch's own badges sit.
+        CGRect line = [lm lineFragmentRectForGlyphAtIndex:g.location effectiveRange:NULL];
+        UIFont *font = [ts attribute:NSFontAttributeName atIndex:r.location effectiveRange:NULL];
+        CGFloat middle = line.origin.y + [lm locationForGlyphAtIndex:g.location].y - font.capHeight / 2;
         CGFloat w = [b[@"w"] doubleValue], h = [b[@"h"] doubleValue];
-        CGRect box = CGRectMake(origin.x + glyph.origin.x - w - 3, origin.y + line.origin.y + (line.size.height - h) / 2, w, h);
+        CGRect box = CGRectMake(origin.x + glyph.origin.x - w - 4, origin.y + middle - h / 2, w, h);
         [(UIImage *)b[@"image"] drawInRect:box];
     }];
 }

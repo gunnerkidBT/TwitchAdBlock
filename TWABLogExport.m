@@ -179,12 +179,26 @@ static NSURL *twab_previousLogURL(void) {
     return [caches URLByAppendingPathComponent:@"TwitchMods-previous-log.txt"];
 }
 
+static void twab_saveLogLines(void (^done)(void));
+
 static void twab_saveLogForLater(void) {
     UIApplication *app = UIApplication.sharedApplication;
     __block UIBackgroundTaskIdentifier task = [app beginBackgroundTaskWithExpirationHandler:^{
         [app endBackgroundTask:task];
         task = UIBackgroundTaskInvalid;
     }];
+    twab_saveLogLines(^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (task != UIBackgroundTaskInvalid) { [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; }
+        });
+    });
+}
+
+#ifdef TWAB_FREEZELOG
+void twab_saveLogNow(void) { twab_saveLogLines(nil); }  // any thread, main one stuck or not
+#endif
+
+static void twab_saveLogLines(void (^done)(void)) {
     // Each save reads only what was logged since the last one and adds it to
     // the kept copy, so saving stays cheap however long the session runs
     // (reading the whole session takes ~30 s; issue #34, battery).
@@ -210,9 +224,7 @@ static void twab_saveLogForLater(void) {
                               [kept componentsJoinedByString:@"\n"]];
             [body writeToURL:twab_savedLogURL() atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (task != UIBackgroundTaskInvalid) { [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; }
-        });
+        if (done) done();
     });
 }
 
@@ -299,6 +311,10 @@ NSURL *twab_writeLogReport(NSArray<NSString *> *settingKeys, NSString *screen, N
     [out appendString:@"\n"];
     [out appendString:mine ? mine[1] : [lines componentsJoinedByString:@"\n"]];
     [out appendString:@"\n"];
+#ifdef TWAB_FREEZELOG
+    extern NSString *twab_freezeLogText(void);
+    [out appendFormat:@"\n──── Freeze log (this and earlier launches) ────\n%@\n", twab_redact(twab_freezeLogText() ?: @"(empty)")];
+#endif
     NSArray *prev = twab_savedLog(NO);
     if (prev) {
         [out appendFormat:@"\n──── Previous launch (last saved %@) ────\n", prev[0]];

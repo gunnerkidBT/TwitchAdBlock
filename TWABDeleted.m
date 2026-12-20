@@ -1,0 +1,492 @@
+// Keep Deleted Messages: a red highlight behind the messages that were deleted,
+// or those messages faded and crossed out (Deleted Message Style).
+//
+// A chat line's view doesn't say which message it shows. Each message gets an
+// invisible number at the end of its text as it arrives (chat connection and
+// chat history); when Twitch deletes one, its number goes on a list, and the
+// line is coloured whenever its text is drawn. Nothing is kept per view, so a
+// view reused for another message while scrolling starts clean.
+// Your own messages are drawn from what you typed and carry no number: those
+// are matched by name and text.
+#import "TWABPerf.h"
+#import "TWABCompat.h"
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <os/log.h>
+#import "SettingsKeys.h"
+
+extern NSUserDefaults *tweakDefaults;
+
+// U+2064, the number in binary (U+2060 = 0, U+2061 = 1), U+2064. None of them
+// has a width or lets a line break.
+static const unichar kEdge = 0x2064, kZero = 0x2060, kOne = 0x2061;
+static const NSUInteger kMaxMessages = 4000;
+
+static NSObject *twab_delLock(void) {
+    static NSObject *o;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ o = [NSObject new]; });
+    return o;
+}
+
+// All below under twab_delLock.
+static NSMutableDictionary<NSString *, NSNumber *> *twab_delNumbers;    // message id -> number
+static NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *twab_delInfo;  // number -> [id, login, room id]
+static NSMutableIndexSet *twab_delMarked;                                // numbers of deleted messages
+static NSMutableArray<NSArray<NSString *> *> *twab_delByText;           // [login, text], for lines without a number
+static NSUInteger twab_delNext = 1;
+
+// Moderators on Twitch's "Detailed" setting see deleted messages crossed out by
+// Twitch, with who did it. There our red goes behind Twitch's look and the grey
+// note is left out. The app starts from the account's setting; a change made in
+// chat settings lasts only while that chat is open and isn't sent anywhere, so
+// it's learned from how deleted lines are drawn.
+static NSString *twab_delSetting;             // the account's: BRIEF / DETAILED / LEGACY, @"" = never picked, nil = not seen
+static NSMutableDictionary<NSString *, NSNumber *> *twab_delMyRole;  // channel login -> 0 viewer, 1 moderator, 2 broadcaster
+static NSString *twab_delLearnedRoom;         // room id twab_delLearned is about
+static BOOL twab_delLearned;                  // Twitch marks deleted lines itself there
+static NSIndexSet *twab_delLatest;            // numbers of the latest deletion
+static CFAbsoluteTime twab_delLatestAt;
+
+static NSString *twab_delMarker(NSUInteger n) {
+    unichar buf[40];
+    NSUInteger len = 0;
+    buf[len++] = kEdge;
+    for (int bit = 63 - __builtin_clzll(n); bit >= 0; bit--) buf[len++] = (n >> bit) & 1 ? kOne : kZero;
+    buf[len++] = kEdge;
+    return [NSString stringWithCharacters:buf length:len];
+}
+
+static BOOL twab_delInvisible(unichar c) {
+    return (c >= 0x2060 && c <= 0x206F) || (c >= 0x200B && c <= 0x200F) || c == 0xFEFF;
+}
+
+// The number at the end of a message in a drawn line, or 0. *more: there's text
+// after it, which is how Twitch's own marking for moderators looks ("Detailed"
+// in its chat settings: crossed out, then "(Deleted by name)").
+static NSUInteger twab_delNumberIn(NSString *s, BOOL *more) {
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSUInteger stop = s.length > 300 ? s.length - 300 : 0;
+    *more = NO;
+    for (NSUInteger i = s.length; i > stop; i--) {
+        unichar last = [s characterAtIndex:i - 1];
+        if (last == kEdge) {
+            NSUInteger j = i - 1, n = 0, bit = 0;
+            while (j > 0 && bit < 32) {
+                unichar c = [s characterAtIndex:j - 1];
+                if (c != kZero && c != kOne) break;
+                if (c == kOne) n |= (NSUInteger)1 << bit;
+                bit++; j--;
+            }
+            if (bit && j > 0 && [s characterAtIndex:j - 1] == kEdge) return n;
+        }
+        if (!twab_delInvisible(last) && ![ws characterIsMember:last]) *more = YES;
+    }
+    return 0;
+}
+
+static NSString *twab_delNumberFor(NSString *msgId, NSString *login, NSString *room) {
+    @synchronized (twab_delLock()) {
+        if (!twab_delNumbers) {
+            twab_delNumbers = [NSMutableDictionary dictionary];
+            twab_delInfo = [NSMutableDictionary dictionary];
+            twab_delMarked = [NSMutableIndexSet indexSet];
+            twab_delByText = [NSMutableArray array];
+        }
+        // The same message can arrive on two connections: one number.
+        NSNumber *n = twab_delNumbers[msgId];
+        if (!n) {
+            n = @(twab_delNext++);
+            twab_delNumbers[msgId] = n;
+            twab_delInfo[n] = @[msgId, login.lowercaseString ?: @"", room ?: @""];
+            if (n.unsignedIntegerValue > kMaxMessages) {
+                NSNumber *old = @(n.unsignedIntegerValue - kMaxMessages);
+                NSString *oldId = twab_delInfo[old][0];
+                if (oldId) [twab_delNumbers removeObjectForKey:oldId];
+                [twab_delInfo removeObjectForKey:old];
+                [twab_delMarked removeIndex:old.unsignedIntegerValue];
+            }
+        }
+        return twab_delMarker(n.unsignedIntegerValue);
+    }
+}
+
+// Links, mentions and cheers are found by the app in the text itself: a space
+// keeps the number out of them.
+static NSString *twab_delJoin(NSString *text, NSString *marker, BOOL bits) {
+    NSRange sp = [text rangeOfString:@" " options:NSBackwardsSearch];
+    NSString *last = sp.location == NSNotFound ? text : [text substringFromIndex:NSMaxRange(sp)];
+    BOOL space = bits || [last rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"@./"]].location != NSNotFound;
+    return [NSString stringWithFormat:@"%@%@%@", text, space ? @" " : @"", marker];
+}
+
+// A chat line from the connection, with its number added. `line` unchanged if
+// it isn't a message.
+NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room, BOOL bits) {
+    TWAB_PERF("deletedNumberLine");
+    NSRange cmd = [line rangeOfString:@" PRIVMSG #"];
+    if (cmd.location == NSNotFound || !msgId.length) return line;
+    NSRange text = [line rangeOfString:@" :" options:0 range:NSMakeRange(cmd.location, line.length - cmd.location)];
+    if (text.location == NSNotFound || NSMaxRange(text) >= line.length) return line;
+    // "@tags :login!login@login.tmi.twitch.tv PRIVMSG #channel :text"
+    NSString *head = [line substringToIndex:cmd.location];
+    NSRange from = [head rangeOfString:@" :" options:NSBackwardsSearch];
+    NSString *login = from.location == NSNotFound ? nil
+        : [[head substringFromIndex:NSMaxRange(from)] componentsSeparatedByString:@"!"].firstObject;
+    NSString *body = [line substringFromIndex:NSMaxRange(text)], *tail = @"";
+    if ([body hasSuffix:@"\x01"]) {  // a /me message ends with this
+        tail = @"\x01";
+        body = [body substringToIndex:body.length - 1];
+    }
+    return [NSString stringWithFormat:@"%@%@%@", [line substringToIndex:NSMaxRange(text)],
+            twab_delJoin(body, twab_delNumberFor(msgId, login, room), bits), tail];
+}
+
+// The messages already in chat when it opens (ChatHistory, GraphQL).
+BOOL twab_deletedNumberHistory(id data) {
+    if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return NO;
+    NSDictionary *channel = [data isKindOfClass:NSDictionary.class] ? data[@"channel"] : nil;
+    if (![channel isKindOfClass:NSDictionary.class]) return NO;
+    NSString *room = [channel[@"id"] isKindOfClass:NSString.class] ? channel[@"id"] : nil;
+    NSArray *msgs = [channel[@"recentChatMessages"] isKindOfClass:NSArray.class] ? channel[@"recentChatMessages"] : nil;
+    NSUInteger n = 0;
+    for (NSDictionary *m in msgs) {
+        if (![m isKindOfClass:NSDictionary.class] || ![m[@"id"] isKindOfClass:NSString.class]) continue;
+        NSDictionary *sender = [m[@"sender"] isKindOfClass:NSDictionary.class] ? m[@"sender"] : nil;
+        NSMutableDictionary *content = [m[@"content"] isKindOfClass:NSMutableDictionary.class] ? m[@"content"] : nil;
+        NSMutableArray *frags = [content[@"fragments"] isKindOfClass:NSMutableArray.class] ? content[@"fragments"] : nil;
+        if (!frags.count) continue;
+        NSString *login = [sender[@"login"] isKindOfClass:NSString.class] ? sender[@"login"] : nil;
+        NSString *marker = twab_delNumberFor(m[@"id"], login, room);
+        NSMutableDictionary *last = [frags.lastObject isKindOfClass:NSMutableDictionary.class] ? frags.lastObject : nil;
+        BOOL plain = last && (!last[@"content"] || last[@"content"] == (id)NSNull.null) && [last[@"text"] isKindOfClass:NSString.class];
+        if (plain) last[@"text"] = twab_delJoin(last[@"text"], marker, NO);
+        else [frags addObject:[@{@"text": marker, @"content": NSNull.null} mutableCopy]];
+        n++;
+    }
+    return n > 0;
+}
+
+// Ask the chat's text views to draw again, so lines on screen are marked (also
+// when the style is changed in settings).
+void twab_delRedraw(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class text = NSClassFromString(@"RCTParagraphTextView");
+        if (!text) return;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:w];
+                while (queue.count) {
+                    UIView *v = queue.lastObject;
+                    [queue removeLastObject];
+                    if ([v isKindOfClass:text]) { [v setNeedsDisplay]; continue; }
+                    [queue addObjectsFromArray:v.subviews];
+                }
+            }
+        }
+    });
+}
+
+// From the app's ChatUISettings request (GraphQL).
+void twab_deletedSetting(id data) {
+    NSDictionary *user = [data isKindOfClass:NSDictionary.class] ? data[@"currentUser"] : nil;
+    NSDictionary *ui = [user isKindOfClass:NSDictionary.class] ? user[@"chatUISettings"] : nil;
+    if (![ui isKindOfClass:NSDictionary.class]) return;
+    id v = ui[@"deletedMessageDisplaySetting"];
+    @synchronized (twab_delLock()) {
+        twab_delSetting = [v isKindOfClass:NSString.class] ? [v copy] : @"";
+    }
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Twitch's deleted messages setting: %{public}@",
+           [v isKindOfClass:NSString.class] ? v : @"not picked");
+}
+
+// A chat opened: the app is back on the account's setting, so what was learned
+// in the last one no longer counts.
+void twab_deletedChatOpened(void) {
+    @synchronized (twab_delLock()) {
+        if (twab_delLearnedRoom)
+            os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] chat opened: back to Twitch's setting for deleted messages");
+        twab_delLearnedRoom = nil;
+        twab_delLatest = nil;
+    }
+}
+
+// From USERSTATE: what you are in this channel.
+void twab_deletedMyRole(NSString *channel, BOOL moderator, BOOL broadcaster) {
+    if (!channel.length) return;
+    @synchronized (twab_delLock()) {
+        if (!twab_delMyRole) twab_delMyRole = [NSMutableDictionary dictionary];
+        twab_delMyRole[channel.lowercaseString] = @(broadcaster ? 2 : moderator ? 1 : 0);
+    }
+}
+
+// Under twab_delLock. Does Twitch mark deleted lines itself in this chat?
+static BOOL twab_delTwitchMarks(NSString *channel, NSString *room) {
+    NSInteger role = twab_delMyRole[channel.lowercaseString ?: @""].integerValue;
+    if (!role) return NO;
+    if (room.length && [room isEqualToString:twab_delLearnedRoom]) return twab_delLearned;
+    if (!twab_delSetting) return NO;  // not known: keep the note
+    // The app's own defaults; it treats LEGACY as DETAILED.
+    if (!twab_delSetting.length) return role == 1;
+    return ![twab_delSetting isEqualToString:@"BRIEF"];
+}
+
+// One message deleted (msgId), or everything so far from one person (timeout,
+// ban). A cleared chat (no login) isn't highlighted: that's every line.
+// YES if Twitch shows on those lines what happened, so no note is needed.
+BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString *room, NSString *channel) {
+    if (!login.length) return NO;
+    login = login.lowercaseString;
+    BOOL shown = NO;
+    @synchronized (twab_delLock()) {
+        if (!twab_delMarked) return NO;
+        NSMutableIndexSet *found = [NSMutableIndexSet indexSet];
+        if (msgId.length) {
+            NSNumber *n = twab_delNumbers[msgId];
+            if (n) [found addIndex:n.unsignedIntegerValue];
+            NSArray *entry = text.length ? @[login, text] : nil;
+            if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
+            if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
+        } else {
+            [twab_delInfo enumerateKeysAndObjectsUsingBlock:^(NSNumber *n, NSArray<NSString *> *info, BOOL *stop) {
+                if ([info[1] isEqualToString:login] && (!room.length || [info[2] isEqualToString:room]))
+                    [found addIndex:n.unsignedIntegerValue];
+            }];
+        }
+        if (found.count) {
+            [twab_delMarked addIndexes:found];
+            twab_delLatest = found;
+            twab_delLatestAt = CFAbsoluteTimeGetCurrent();
+            shown = twab_delTwitchMarks(channel, twab_delInfo[@(found.lastIndex)][2]);
+        }
+    }
+    twab_delRedraw();
+    // Once more when Twitch has had time to mark them (twab_delLearn).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ twab_delRedraw(); });
+    return shown;
+}
+
+// Under twab_delLock, for a deleted line being drawn. `marked`: by Twitch.
+static void twab_delLearn(NSUInteger n, BOOL marked) {
+    if (![twab_delLatest containsIndex:n]) return;
+    // Twitch's marking comes over another connection: "not marked" counts
+    // only after a few seconds.
+    if (!marked && CFAbsoluteTimeGetCurrent() - twab_delLatestAt < 3) return;
+    NSString *room = twab_delInfo[@(n)][2];
+    if (!room.length || ([room isEqualToString:twab_delLearnedRoom] && twab_delLearned == marked)) return;
+    twab_delLearnedRoom = room;
+    twab_delLearned = marked;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Twitch %{public}s deleted lines itself in this chat", marked ? "marks" : "doesn't mark");
+}
+
+#ifdef TWAB_TEST_SERVER
+// Test runs: treat the newest messages from other people as deleted, on this
+// phone only.
+NSUInteger twab_deletedTestMarkLast(NSUInteger count) {
+    NSUInteger done = 0;
+    @synchronized (twab_delLock()) {
+        for (NSUInteger n = twab_delNext; n > 1 && done < count; n--)
+            if (twab_delInfo[@(n - 1)]) { [twab_delMarked addIndex:n - 1]; done++; }
+    }
+    twab_delRedraw();
+    return done;
+}
+#endif
+
+// Does a drawn line (emotes are U+FFFC in it) show this text?
+static BOOL twab_delSameText(NSString *drawn, NSString *text) {
+    NSMutableString *clean = [NSMutableString string];
+    for (NSUInteger i = 0; i < drawn.length; i++) {
+        unichar c = [drawn characterAtIndex:i];
+        if (twab_delInvisible(c)) continue;
+        [clean appendFormat:@"%C", c];
+    }
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    text = [text stringByTrimmingCharactersInSet:ws];
+    NSArray<NSString *> *parts = [clean componentsSeparatedByString:@"\uFFFC"];
+    if (parts.count == 1) return [[clean stringByTrimmingCharactersInSet:ws] isEqualToString:text];
+    NSUInteger at = 0, words = 0;
+    for (NSUInteger i = 0; i < parts.count; i++) {
+        NSString *p = [parts[i] stringByTrimmingCharactersInSet:ws];
+        if (!p.length) continue;
+        words++;
+        NSRange r = [text rangeOfString:p options:0 range:NSMakeRange(at, text.length - at)];
+        if (r.location == NSNotFound || (i == 0 && r.location != 0)) return NO;
+        at = NSMaxRange(r);
+    }
+    if (words) return YES;
+    NSUInteger n = 0;
+    for (NSString *w in [text componentsSeparatedByString:@" "]) if (w.length) n++;
+    return n == parts.count - 1;
+}
+
+static BOOL twab_delByName;  // how the last one was found, for the log
+static BOOL twab_delByTwitch;  // Twitch crossed the last one out itself
+
+static BOOL twab_delIsDeleted(NSTextStorage *ts) {
+    NSString *s = ts.string;
+    twab_delByTwitch = NO;
+    if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return NO;
+    NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
+    NSRange end = [s rangeOfString:sep];
+    if (end.location == NSNotFound) return NO;
+    BOOL more;
+    NSUInteger n = twab_delNumberIn(s, &more);
+    twab_delByName = !n;
+    @synchronized (twab_delLock()) {
+        if (n) {
+            if (![twab_delMarked containsIndex:n]) return NO;
+            twab_delByTwitch = more;
+            twab_delLearn(n, more);
+            return YES;
+        }
+        if (!twab_delByText.count) return NO;
+        NSRange open = [s rangeOfString:@"\u2068" options:NSBackwardsSearch range:NSMakeRange(0, end.location)];
+        if (open.location == NSNotFound) return NO;
+        NSString *name = [s substringWithRange:NSMakeRange(NSMaxRange(open), end.location - NSMaxRange(open))].lowercaseString;
+        NSString *body = [s substringFromIndex:NSMaxRange(end)];
+        // Your own line, marked by Twitch: crossed out, then "(Deleted by name)".
+        NSString *before = nil;
+        NSRange paren = [body rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"(\uFF08"]
+                                              options:NSBackwardsSearch];
+        if (paren.location != NSNotFound && paren.location > 0 &&
+            [[ts attribute:NSStrikethroughStyleAttributeName atIndex:NSMaxRange(end) effectiveRange:NULL] integerValue])
+            before = [body substringToIndex:paren.location];
+        for (NSArray<NSString *> *e in twab_delByText) {
+            if (![name isEqualToString:e[0]] && ![name hasSuffix:[NSString stringWithFormat:@"(%@)", e[0]]]) continue;
+            if (twab_delSameText(body, e[1])) return YES;
+            if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
+        }
+    }
+    return NO;
+}
+
+// ─── Drawing (main thread) ──────────────────────────────────────────────────
+
+static char twab_delLayerKey, twab_delFadedKey;
+static BOOL twab_delDrawing, twab_delHit;
+
+void twab_deletedDrawStart(void) { twab_delDrawing = YES; twab_delHit = NO; }
+
+static BOOL twab_delFadeStyle(void) { return [tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1; }
+
+// A line through the message's own text, not the name or the emotes (those are
+// separate views over the text; they fade with it).
+static void twab_delStrike(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
+    NSTextStorage *ts = lm.textStorage;
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    NSRange sep = [ts.string rangeOfString:[NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068]];
+    if (!c || sep.location == NSNotFound) return;
+    NSRange body = NSMakeRange(NSMaxRange(sep), ts.length - NSMaxRange(sep));
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    BOOL (^blank)(unichar) = ^BOOL(unichar ch) {
+        return (ch >= 0x2060 && ch <= 0x206F) || [ws characterIsMember:ch];
+    };
+    CGContextSaveGState(c);
+    [lm enumerateLineFragmentsForGlyphRange:glyphs usingBlock:^(CGRect rect, CGRect used, NSTextContainer *tc, NSRange lineGlyphs, BOOL *stop) {
+        NSRange chars = NSIntersectionRange([lm characterRangeForGlyphRange:lineGlyphs actualGlyphRange:NULL], body);
+        NSUInteger i = chars.location, end = NSMaxRange(chars);
+        while (i < end) {
+            unichar ch = [ts.string characterAtIndex:i];
+            if (ch == 0xFFFC || blank(ch)) { i++; continue; }
+            NSUInteger from = i, to = i + 1;  // up to the last letter before an emote or the line's end
+            for (; i < end; i++) {
+                ch = [ts.string characterAtIndex:i];
+                if (ch == 0xFFFC) break;
+                if (!blank(ch)) to = i + 1;
+            }
+            NSRange g = [lm glyphRangeForCharacterRange:NSMakeRange(from, to - from) actualCharacterRange:NULL];
+            if (!g.length) continue;
+            UIFont *font = [ts attribute:NSFontAttributeName atIndex:from effectiveRange:NULL] ?: [UIFont systemFontOfSize:14];
+            UIColor *color = [ts attribute:NSForegroundColorAttributeName atIndex:from effectiveRange:NULL] ?: UIColor.grayColor;
+            CGRect box = [lm boundingRectForGlyphRange:g inTextContainer:tc];
+            CGFloat y = origin.y + rect.origin.y + [lm locationForGlyphAtIndex:g.location].y - font.xHeight / 2;
+            CGContextSetFillColorWithColor(c, color.CGColor);
+            CGContextFillRect(c, CGRectMake(origin.x + box.origin.x, y - 0.5, box.size.width, 1));
+        }
+    }];
+    CGContextRestoreGState(c);
+}
+
+// From the layout manager, once the text is drawn.
+void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
+    TWAB_PERF("deletedDrawText");
+    if (!twab_delDrawing || !NSThread.isMainThread) return;
+    if (!twab_delHit) twab_delHit = twab_delIsDeleted(lm.textStorage);
+    if (twab_delHit && !twab_delByTwitch && twab_delFadeStyle()) twab_delStrike(lm, glyphs, origin);
+}
+
+// The highlight spans the whole row, as wide as the chat. It's put in the
+// row's own layer: the views in between are only as wide as the text and clip.
+static void twab_delPlace(UIView *para, CALayer *layer) {
+    UIView *row = para;
+    for (UIView *v = para; v; v = v.superview)
+        if ([v.accessibilityIdentifier isEqualToString:@"chat-message-row"]) { row = v; break; }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (layer.superlayer != row.layer) [row.layer insertSublayer:layer atIndex:0];
+    layer.frame = row.bounds;
+    layer.sublayers.firstObject.frame = CGRectMake(0, 0, 3, layer.bounds.size.height);
+    [CATransaction commit];
+}
+
+static void twab_delSetFaded(UIView *para, BOOL faded) {
+    BOOL was = objc_getAssociatedObject(para, &twab_delFadedKey) != nil;
+    if (was == faded) return;
+    para.alpha = faded ? 0.5 : 1;
+    objc_setAssociatedObject(para, &twab_delFadedKey, faded ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void twab_delRemoveRed(UIView *para) {
+    CALayer *layer = objc_getAssociatedObject(para, &twab_delLayerKey);
+    if (!layer) return;
+    [layer removeFromSuperlayer];
+    objc_setAssociatedObject(para, &twab_delLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void twab_deletedClear(UIView *para) {
+    twab_delRemoveRed(para);
+    twab_delSetFaded(para, NO);
+}
+
+void twab_deletedLayout(UIView *para) {
+    TWAB_PERF("deletedLayout");
+    CALayer *layer = objc_getAssociatedObject(para, &twab_delLayerKey);
+    if (layer) twab_delPlace(para, layer);
+}
+
+void twab_deletedDrawEnd(UIView *textView) {
+    TWAB_PERF("deletedDrawEnd");
+    twab_delDrawing = NO;
+    UIView *para = textView.superview;
+    if (!para) return;
+    // Crossed Out on a line Twitch crossed out already: nothing to add.
+    if (!twab_delHit || (twab_delByTwitch && twab_delFadeStyle())) { twab_deletedClear(para); return; }
+    static int logs;
+    if (logs < 10 && !objc_getAssociatedObject(para, &twab_delLayerKey) && !objc_getAssociatedObject(para, &twab_delFadedKey)) {
+        logs++;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] %{public}s a deleted message (found by %{public}s)%{public}s",
+               twab_delFadeStyle() ? "faded" : "highlighted", twab_delByName ? "name and text" : "number",
+               twab_delByTwitch ? ", crossed out by Twitch" : "");
+    }
+    if (twab_delFadeStyle()) {
+        twab_delRemoveRed(para);
+        twab_delSetFaded(para, YES);
+        return;
+    }
+    twab_delSetFaded(para, NO);
+    CALayer *layer = objc_getAssociatedObject(para, &twab_delLayerKey);
+    if (!layer) {
+        UIColor *red = [UIColor colorWithRed:0.92 green:0.02 blue:0 alpha:1];
+        layer = [CALayer layer];
+        layer.backgroundColor = [red colorWithAlphaComponent:0.18].CGColor;
+        layer.zPosition = -1;  // behind the text and the emotes
+        CALayer *bar = [CALayer layer];
+        bar.backgroundColor = red.CGColor;
+        [layer addSublayer:bar];
+        objc_setAssociatedObject(para, &twab_delLayerKey, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    twab_delPlace(para, layer);
+}

@@ -32,6 +32,7 @@
 //   • Sending works by typing the emote's name (it's plain chat text). The
 //     picker button in EmotePicker.x inserts names for you.
 
+#import "TWABPerf.h"
 #import "TWABCompat.h"
 #import "TWABLogTools.h"
 #import "JSONDig.h"
@@ -290,6 +291,7 @@ static NSArray<NSDictionary *> *twab_loadEmotesFromDisk(NSString *roomKey) {
 // Register a provider's cached emotes for `roomKey` (a room id or
 // TWAB_GLOBAL_ROOM). Caller holds the emote queue's barrier, so the emotes
 // are in place before any later chat message is matched.
+static NSMutableSet<NSString *> *twab_7tvRooms(void);
 static void twab_registerCachedEmotesLocked(NSString *roomKey, NSString *provider) {
     NSString *fileKey = [NSString stringWithFormat:@"%@_%@", roomKey, provider];
     NSArray<NSDictionary *> *cached = twab_loadEmotesFromDisk(fileKey);
@@ -507,10 +509,12 @@ static void twab_registerEmote(NSString *word, NSString *provider,
 // before a big 7TV list arrived (2.3 MB, 21 s on a slow connection after
 // Reload Emotes) showed only BTTV/FFZ until it was reopened.
 NSString *const TWABEmoteSetsChangedNotification = @"TWABEmoteSetsChanged";
+static void twab_grantLateEmotesTry(int tries);
 static void twab_emoteSetsChanged(void) {
     dispatch_barrier_async(twab_emoteQueue(), ^{
         dispatch_async(dispatch_get_main_queue(), ^{
             [NSNotificationCenter.defaultCenter postNotificationName:TWABEmoteSetsChangedNotification object:nil];
+            twab_grantLateEmotesTry(5);
         });
     });
 }
@@ -524,6 +528,7 @@ static void twab_evictOldestRoomsLocked(void) {
         NSString *evicted = lru.firstObject;
         [lru removeObjectAtIndex:0];
         [twab_loadedRooms() removeObject:evicted];
+        [twab_7tvRooms() removeObject:evicted];
         NSSet *fakeIds = [twab_roomFakeIds()[evicted] copy];
         [twab_roomFakeIds() removeObjectForKey:evicted];
         NSString *prefix = twab_wordKey(evicted, @"");
@@ -728,6 +733,122 @@ static NSMutableDictionary *twab_emoteSetFor(NSArray<NSDictionary *> *emotes, NS
     return set;
 }
 
+// Twitch asks for that list once, when chat opens. On a first visit 7TV answers
+// later (1.4 s typically, up to 7 s), and your own messages with the channel's
+// emotes stayed text. The same response starts the rest of chat, so it can't
+// wait. Twitch's chat also takes new emotes while open: the PubSub topic
+// user-emote-entitlements-v1 (a GRANT when you get a sub's emotes) adds them to
+// the list. Late emotes are handed to the app as such a message; nothing is sent.
+// Only the live player listens: in an offline channel's Chat tab the emotes
+// come with the next time that chat is opened.
+static NSString *twab_listRoom;                                 // these five: main thread only
+static NSMutableDictionary<NSString *, NSString *> *twab_listGiven;  // word -> our id
+static NSSet<NSString *> *twab_listTwitchWords;
+static NSString *twab_grantSubId, *twab_grantUserId;
+static __weak id twab_grantSocket;
+
+static void twab_noteEmoteList(NSString *room, NSArray *emotes, NSSet *twitchWords) {
+    NSMutableDictionary *given = [NSMutableDictionary dictionary];
+    for (NSDictionary *e in emotes) given[e[@"word"]] = e[@"fake"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        twab_listRoom = room;
+        twab_listGiven = given;
+        twab_listTwitchWords = twitchWords;
+    });
+}
+
+// The app subscribing: the message must carry this subscription's id.
+static void twab_noteGrantSubscription(id socket, NSString *frame) {
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[frame dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSDictionary *sub = [j isKindOfClass:NSDictionary.class] ? j[@"subscribe"] : nil;
+    NSDictionary *pubsub = [sub isKindOfClass:NSDictionary.class] ? sub[@"pubsub"] : nil;
+    NSString *topic = [pubsub isKindOfClass:NSDictionary.class] ? pubsub[@"topic"] : nil, *sid = sub[@"id"];
+    if (![topic isKindOfClass:NSString.class] || ![sid isKindOfClass:NSString.class] ||
+        ![topic hasPrefix:@"user-emote-entitlements-v1."]) return;
+    NSString *user = [topic substringFromIndex:@"user-emote-entitlements-v1.".length];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        twab_grantSubId = sid;
+        twab_grantUserId = user;
+        twab_grantSocket = socket;
+    });
+}
+
+// Left the live player: that subscription no longer hears anything.
+static void twab_noteUnsubscribed(NSString *frame) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (twab_grantSubId.length && [frame containsString:twab_grantSubId]) twab_grantSubId = nil;
+    });
+}
+
+static BOOL twab_deliverToApp(id socket, NSString *frame) {
+    SEL str = @selector(webSocket:didReceiveMessageWithString:), any = @selector(webSocket:didReceiveMessage:);
+    SEL getDelegate = @selector(delegate), getQueue = NSSelectorFromString(@"delegateDispatchQueue");
+    if (![socket respondsToSelector:getDelegate] || ![socket respondsToSelector:getQueue]) return NO;
+    id target = ((id (*)(id, SEL))objc_msgSend)(socket, getDelegate);
+    dispatch_queue_t q = ((dispatch_queue_t (*)(id, SEL))objc_msgSend)(socket, getQueue);
+    SEL sel = [target respondsToSelector:str] ? str : [target respondsToSelector:any] ? any : NULL;
+    if (!sel || !q) return NO;
+    dispatch_async(q, ^{ ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, socket, frame); });
+    return YES;
+}
+
+static void twab_grantLateEmotesTry(int tries) {
+    NSString *room = twab_listRoom;
+    if (!room.length || ![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return;
+    __block NSArray *channel, *global;
+    dispatch_sync(twab_emoteQueue(), ^{
+        channel = twab_emotesForRoomLocked(room);
+        global = twab_emotesForRoomLocked(TWAB_GLOBAL_ROOM);
+    });
+    NSSet *channelWords = [NSSet setWithArray:[channel valueForKey:@"word"]];
+    NSMutableDictionary *fresh = [NSMutableDictionary dictionary];
+    NSMutableArray *sets = [NSMutableArray array];
+    for (NSArray *list in @[channel, global]) {
+        BOOL ch = list == channel;
+        NSString *setID = ch ? [@"twab-channel-" stringByAppendingString:room] : @"twab-global";
+        NSMutableArray *add = [NSMutableArray array];
+        for (NSDictionary *e in list) {
+            NSString *word = e[@"word"];
+            if (!ch && [channelWords containsObject:word]) continue;
+            // The app drops an older emote of the same name: never Twitch's own.
+            if ([twab_listGiven[word] isEqual:e[@"fake"]] || [twab_listTwitchWords containsObject:word]) continue;
+            fresh[word] = e[@"fake"];
+            [add addObject:@{@"id": e[@"fake"], @"token": word, @"set_id": setID, @"type": @"GLOBALS",
+                             @"asset_type": [e[@"animated"] boolValue] ? @"ANIMATED" : @"STATIC"}];
+        }
+        if (add.count)
+            [sets addObject:@{@"id": setID, @"emotes": add,
+                              @"owner": @{@"id": ch ? @"9000000000" : @"9000000001",
+                                          @"login": ch ? @"twab_channel" : @"twab_global",
+                                          @"display_name": ch ? @"7TV / BTTV / FFZ Channel" : @"7TV / BTTV / FFZ Global",
+                                          @"profile_image_url": @""}}];
+    }
+    if (!sets.count) return;
+    // The app adds them to the chat that's open, so it must be this one.
+    id socket = twab_grantSocket;
+    if (!socket || !twab_grantSubId.length || !twab_grantUserId.length || ![twab_currentRoom isEqualToString:room]) {
+        if (tries > 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ twab_grantLateEmotesTry(tries - 1); });
+        else
+            os_log(OS_LOG_DEFAULT, "[TWAB-Sent] %lu late emotes not added: %{public}s", (unsigned long)fresh.count,
+                   !socket || !twab_grantSubId.length ? "no subscription seen" : "another chat is open");
+        return;
+    }
+    NSString *(^json)(id) = ^NSString *(id o) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+        return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    };
+    NSString *payload = json(@{@"action": @"GRANT", @"user_id": twab_grantUserId, @"emote_sets": sets});
+    NSString *frame = payload ? json(@{
+        @"id": [@"twab-grant-" stringByAppendingString:NSUUID.UUID.UUIDString], @"type": @"notification",
+        @"timestamp": [[NSISO8601DateFormatter new] stringFromDate:NSDate.date],
+        @"notification": @{@"subscription": @{@"id": twab_grantSubId}, @"type": @"pubsub", @"pubsub": payload}}) : nil;
+    BOOL ok = frame && twab_deliverToApp(socket, frame);
+    if (ok) [twab_listGiven addEntriesFromDictionary:fresh];
+    os_log(OS_LOG_DEFAULT, "[TWAB-Sent] %lu late emotes %{public}s the open chat's emote list room=%{public}@",
+           (unsigned long)fresh.count, ok ? "added to" : "could not be added to", room);
+}
+
 NSData *twab_injectChatEmoteSets(NSData *data, NSURLRequest *request) {
     if (!data.length || ![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return data;
     NSInteger index = -1;
@@ -764,6 +885,15 @@ NSData *twab_injectChatEmoteSets(NSData *data, NSURLRequest *request) {
         channel = twab_emotesForRoomLocked(room);
         global = twab_emotesForRoomLocked(TWAB_GLOBAL_ROOM);
     });
+    NSMutableSet *twitchWords = [NSMutableSet set];
+    for (NSDictionary *set in sets) {
+        NSArray *ems = [set isKindOfClass:NSDictionary.class] ? set[@"emotes"] : nil;
+        if (![ems isKindOfClass:NSArray.class]) continue;
+        for (NSDictionary *e in ems)
+            if ([e isKindOfClass:NSDictionary.class] && [e[@"token"] isKindOfClass:NSString.class]) [twitchWords addObject:e[@"token"]];
+    }
+    // Channel last: its emote wins over a global one of the same name.
+    twab_noteEmoteList(room, [global arrayByAddingObjectsFromArray:channel], twitchWords);
     if (!channel.count && !global.count) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Sent] emote list not edited: no 3rd-party emotes registered yet");
         return data;
@@ -823,7 +953,34 @@ NSData *twab_injectChatEmoteSets(NSData *data, NSURLRequest *request) {
 // surprise null/array/string at any level fails the request rather than
 // crashing the chat thread.
 
+// Rooms whose 7TV emotes are in: from the disk cache, or 7TV has answered (also
+// when the channel has none). Under the emote queue.
+static NSMutableSet<NSString *> *twab_7tvRooms(void) {
+    static NSMutableSet *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [NSMutableSet set]; });
+    return s;
+}
+
+static BOOL twab_7tvIsIn(NSString *room) {
+    __block BOOL in = NO;
+    dispatch_sync(twab_emoteQueue(), ^{ in = [twab_7tvRooms() containsObject:room]; });
+    return in;
+}
+
+static void twab_note7TVAnswered(NSString *room) {
+    if (room.length) dispatch_barrier_async(twab_emoteQueue(), ^{ [twab_7tvRooms() addObject:room]; });
+}
+
 static void twab_load7TVSetTry(NSString *url, NSString *room, int attempt) {
+#ifdef TWAB_TEST_SERVER
+    // tools/apptest: a 7TV that answers late.
+    if (attempt == 0 && room.length && [tweakDefaults boolForKey:@"TWTestSlow7TV"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                       ^{ twab_load7TVSetTry(url, room, 1); });
+        return;
+    }
+#endif
     [[twab_emoteAPISession() dataTaskWithURL:[NSURL URLWithString:url]
                               completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
@@ -834,11 +991,11 @@ static void twab_load7TVSetTry(NSString *url, NSString *room, int attempt) {
             return;
         }
         id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if (![j isKindOfClass:NSDictionary.class]) return;
+        if (![j isKindOfClass:NSDictionary.class]) { twab_note7TVAnswered(room); return; }
         id set = j[@"emote_set"];  // /users/twitch wraps in emote_set
         if (![set isKindOfClass:NSDictionary.class]) set = j;
         id emotes = set[@"emotes"];
-        if (![emotes isKindOfClass:NSArray.class]) return;
+        if (![emotes isKindOfClass:NSArray.class]) { twab_note7TVAnswered(room); return; }
         NSString *roomKey = room.length ? room : TWAB_GLOBAL_ROOM;
         NSMutableArray *cacheEntries = [NSMutableArray array];
         NSUInteger n = 0, zw = 0;
@@ -876,6 +1033,7 @@ static void twab_load7TVSetTry(NSString *url, NSString *room, int attempt) {
         }
         if (cacheEntries.count)
             twab_saveEmotesToDisk([NSString stringWithFormat:@"%@_7tv", roomKey], cacheEntries);
+        twab_note7TVAnswered(room);
         twab_featureWorked(@"emotes-7tv-loaded");
         twab_emoteSetsChanged();
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] 7TV +%lu (%lu zero-width) %{public}@",
@@ -1051,6 +1209,8 @@ static void twab_loadChannelEmotes(NSString *roomId) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Emote] loading channel room=%{public}@", room);
         for (NSString *prov in @[@"7tv", @"bttv", @"ffz"])
             twab_registerCachedEmotesLocked(room, prov);
+        for (NSString *fake in twab_roomFakeIds()[room])
+            if ([twab_byFakeId()[fake][@"provider"] isEqual:@"7tv"]) { [twab_7tvRooms() addObject:room]; break; }
         twab_load7TVSet([NSString stringWithFormat:@"https://7tv.io/v3/users/twitch/%@", room], room);
         twab_loadBTTVChannel(room);
         twab_loadFFZSet([NSString stringWithFormat:@"https://api.frankerfacez.com/v1/room/id/%@", room], room);
@@ -1069,6 +1229,7 @@ void twab_reloadEmotes(void) {
         [twab_byWord() removeAllObjects];
         [twab_byFakeId() removeAllObjects];
         [twab_loadedRooms() removeAllObjects];
+        [twab_7tvRooms() removeAllObjects];
         [twab_lruRooms() removeAllObjects];
         [twab_roomFakeIds() removeAllObjects];
         NSString *cacheDir = twab_emoteCacheDir();
@@ -1228,6 +1389,7 @@ static NSURL *twab_rewriteEmoteURLForSession(NSURL *url, NSURLSession *session) 
 // For Tweak.x's completion-handler hook (used by native views such as the
 // chat box's emote preview).
 NSURL *twab_realEmoteURL(NSURL *url) {
+    TWAB_PERF("realEmoteURL");
     if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled]) return nil;
     // Completion-handler requests come from native screens (VOD chat
     // replay, the chat box preview): provider GIF for animated emotes.
@@ -1584,11 +1746,19 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
 // Returns nil if not found.
 static NSString *twab_extractTag(NSString *tagsPart, NSString *key) {
     NSString *needle = [key stringByAppendingString:@"="];
-    NSRange r = [tagsPart rangeOfString:needle];
+    // Whole tag names only: a reply carries reply-parent-user-id= ahead of
+    // user-id=, which gave the person replying the other one's paint.
+    NSRange r = [tagsPart rangeOfString:needle options:NSLiteralSearch];
+    while (r.location != NSNotFound && r.location > 0) {
+        unichar before = [tagsPart characterAtIndex:r.location - 1];
+        if (before == ';' || before == '@') break;
+        NSUInteger next = NSMaxRange(r);
+        r = [tagsPart rangeOfString:needle options:NSLiteralSearch range:NSMakeRange(next, tagsPart.length - next)];
+    }
     if (r.location == NSNotFound) return nil;
     NSUInteger start = r.location + r.length;
     NSRange semi = [tagsPart rangeOfString:@";"
-                                  options:0
+                                  options:NSLiteralSearch
                                     range:NSMakeRange(start, tagsPart.length - start)];
     NSUInteger end = (semi.location == NSNotFound) ? tagsPart.length : semi.location;
     return [tagsPart substringWithRange:NSMakeRange(start, end - start)];
@@ -1683,11 +1853,11 @@ extern void twab_cosmeticsNoteChatter(NSString *displayName, NSString *userId); 
 
 static NSString *twab_injectIRCEmotes(NSString *line) {
     if (![line hasPrefix:@"@"]) return nil;
-    NSRange privmsg = [line rangeOfString:@" PRIVMSG #"];
+    NSRange privmsg = [line rangeOfString:@" PRIVMSG #" options:NSLiteralSearch];
     if (privmsg.location == NSNotFound) return nil;
 
     NSRange textSep = [line rangeOfString:@" :"
-                                  options:0
+                                  options:NSLiteralSearch
                                     range:NSMakeRange(privmsg.location,
                                                        line.length - privmsg.location)];
     if (textSep.location == NSNotFound) return nil;
@@ -1695,7 +1865,7 @@ static NSString *twab_injectIRCEmotes(NSString *line) {
     if (textStart >= line.length) return nil;
     NSString *text = [line substringFromIndex:textStart];
 
-    NSRange tagsEnd = [line rangeOfString:@" :"];
+    NSRange tagsEnd = [line rangeOfString:@" :" options:NSLiteralSearch];
     if (tagsEnd.location == NSNotFound) return nil;
     NSString *tagsPart = [line substringToIndex:tagsEnd.location];
 
@@ -1781,13 +1951,13 @@ static NSString *twab_injectIRCEmotes(NSString *line) {
     // Append our entries to the existing emotes= value (or add the tag if missing).
     NSString *combined = [newEntries componentsJoinedByString:@"/"];
     NSString *newTags;
-    NSRange emotesTag = [tagsPart rangeOfString:@"emotes="];
+    NSRange emotesTag = [tagsPart rangeOfString:@"emotes=" options:NSLiteralSearch];
     if (emotesTag.location == NSNotFound) {
         newTags = [tagsPart stringByAppendingFormat:@";emotes=%@", combined];
     } else {
         NSUInteger valStart = emotesTag.location + emotesTag.length;
         NSRange semicolon = [tagsPart rangeOfString:@";"
-                                            options:0
+                                            options:NSLiteralSearch
                                               range:NSMakeRange(valStart,
                                                                  tagsPart.length - valStart)];
         NSUInteger valEnd = (semicolon.location == NSNotFound) ? tagsPart.length
@@ -1925,7 +2095,8 @@ static char twab_handlerWrappedKey;
 // timeouts); a full chat clear as CLEARCHAT with no user. With the setting
 // on, these never reach Twitch's chat — so nothing gets removed — and a
 // NOTICE system line saying what happened takes their place.
-// Returns the NOTICE line replacing a moderation command, or nil if `line`
+// Returns the NOTICE line replacing a moderation command, @"" if Twitch shows
+// it on the messages themselves (moderators, TWABDeleted.m), or nil if `line`
 // isn't one.
 static NSString *twab_moderationNotice(NSString *line) {
     NSString *tags = @"", *rest = line;
@@ -1964,19 +2135,49 @@ static NSString *twab_moderationNotice(NSString *line) {
     } else {
         text = @"Chat was cleared by a moderator.";
     }
+    // Red highlight behind what was deleted (TWABDeleted.m).
+    extern BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString *room, NSString *channel);
+    NSString *room = twab_extractTag(tags, @"room-id");
+    BOOL shown = NO;
+    if (isMsg) shown = twab_deletedNote(twab_extractTag(tags, @"target-msg-id"), twab_extractTag(tags, @"login"), trailing, room, channel);
+    else if (trailing.length) shown = twab_deletedNote(nil, trailing, nil, room, channel);
     // Kind only: the notice holds other people's names and messages.
     twab_featureWorked(@"keep-deleted");
-    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] kept messages: %{public}s",
-           isMsg ? "one message deleted" : trailing.length ? "user timed out or banned" : "chat cleared");
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] kept messages: %{public}s%{public}s",
+           isMsg ? "one message deleted" : trailing.length ? "user timed out or banned" : "chat cleared",
+           shown ? " (no note: Twitch shows it to moderators)" : "");
+    if (shown) return @"";
     // A plain system line, like Twitch's own moderation notices.
     return [NSString stringWithFormat:@"@msg-id=twab_moderation :tmi.twitch.tv NOTICE #%@ :%@", channel, text];
+}
+
+// Bonus Round's live updates (promo-train-events-v1): {"type": progress /
+// level_up / campaign_update, "data": {"sequence_id", "progress": {"level",
+// "goal", ..}, "opted_out"}}. The topic's name isn't in the frame, so match
+// the shape (issue #39).
+static BOOL twab_isPromoTrainEvent(NSString *pubsub) {
+    if ([pubsub rangeOfString:@"\"progress\""].location == NSNotFound &&
+        [pubsub rangeOfString:@"\"level_up\""].location == NSNotFound &&
+        [pubsub rangeOfString:@"\"campaign_update\""].location == NSNotFound) return NO;
+    NSDictionary *event = [NSJSONSerialization JSONObjectWithData:[pubsub dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if (![event isKindOfClass:NSDictionary.class]) return NO;
+    NSString *type = event[@"type"];
+    NSDictionary *d = event[@"data"];
+    if (![type isKindOfClass:NSString.class] || ![d isKindOfClass:NSDictionary.class]) return NO;
+    if (![@[@"progress", @"level_up", @"campaign_update"] containsObject:type]) return NO;
+    if (!d[@"sequence_id"] && !d[@"sequenceId"]) return NO;
+    NSDictionary *progress = d[@"progress"];
+    if ([progress isKindOfClass:NSDictionary.class]) return progress[@"level"] && progress[@"goal"];
+    return [type isEqualToString:@"campaign_update"] && (d[@"opted_out"] || d[@"optedOut"]);
 }
 
 // Filter Hermes PubSub notification frames that deliver community highlight
 // data (predictions, polls, hype trains) via WebSocket. Returns a replacement
 // frame to suppress the notification, or nil to pass the original through.
 static NSString *twab_filterHermesNotification(NSString *frame) {
+    TWAB_PERF("filterHermesNotification");
     if (!frame.length || [frame characterAtIndex:0] != '{') return nil;
+    if ([frame containsString:@"\"twab-grant-"]) return nil;  // ours, not Twitch's
     BOOL highlights = [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights];
     BOOL leaderboard = [tweakDefaults boolForKey:TWABKeyHideLeaderboard];
     if (!highlights && !leaderboard) return nil;
@@ -2057,6 +2258,12 @@ static NSString *twab_filterHermesNotification(NSString *frame) {
         return @"{\"type\":\"keepalive\"}";
     }
 
+    if ([tweakDefaults boolForKey:TWABKeyHideHypeTrains] && twab_isPromoTrainEvent(pubsub)) {
+        static int logs;
+        if (logs++ < 8) os_log(OS_LOG_DEFAULT, "[TWAB-Hide] dropped Bonus Round WS update");
+        return @"{\"type\":\"keepalive\"}";
+    }
+
     if ([tweakDefaults boolForKey:TWABKeyHideDrops] &&
         [pubsub rangeOfString:@"\"drop\"" options:NSCaseInsensitiveSearch].location != NSNotFound) {
         os_log(OS_LOG_DEFAULT, "[TWAB-Hide] dropped drops WS notification");
@@ -2076,14 +2283,14 @@ static NSString *twab_filterHermesNotification(NSString *frame) {
 // hold-up inside the app.
 static void twab_logChatArrival(NSString *s) {
     if (s.length < 20 || [s characterAtIndex:0] != '@') return;
-    if ([s rangeOfString:@" PRIVMSG #"].location == NSNotFound) return;
+    if ([s rangeOfString:@" PRIVMSG #" options:NSLiteralSearch].location == NSNotFound) return;
     static double sum, worst;
     static int n, rounds;
     if (rounds >= 12) return;
     double now = [NSDate date].timeIntervalSince1970 * 1000.0;
     for (NSString *line in [s componentsSeparatedByString:@"\r\n"]) {
-        if ([line rangeOfString:@" PRIVMSG #"].location == NSNotFound) continue;
-        NSRange sp = [line rangeOfString:@" "];
+        if ([line rangeOfString:@" PRIVMSG #" options:NSLiteralSearch].location == NSNotFound) continue;
+        NSRange sp = [line rangeOfString:@" " options:NSLiteralSearch];
         if (sp.location == NSNotFound) continue;
         NSString *ts = twab_extractTag([line substringToIndex:sp.location], @"tmi-sent-ts");
         if (!ts.length) continue;
@@ -2099,7 +2306,22 @@ static void twab_logChatArrival(NSString *s) {
     }
 }
 
+// "PRIVMSG", "CLEARCHAT"…: the word after the tags and the sender. Read from its
+// place in the line, so a message that mentions one isn't taken for it.
+static NSString *twab_ircCommand(NSString *line) {
+    NSUInteger n = line.length, i = 0;
+    for (int part = 0; part < 2; part++) {
+        if (i >= n || [line characterAtIndex:i] != (part ? ':' : '@')) continue;
+        NSRange sp = [line rangeOfString:@" " options:NSLiteralSearch range:NSMakeRange(i, n - i)];
+        if (sp.location == NSNotFound) return @"";
+        i = NSMaxRange(sp);
+    }
+    NSRange sp = [line rangeOfString:@" " options:NSLiteralSearch range:NSMakeRange(i, n - i)];
+    return [line substringWithRange:NSMakeRange(i, (sp.location == NSNotFound ? n : sp.location) - i)];
+}
+
 static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
+    TWAB_PERF("rewriteIRCFrame");
     twab_pointsCheckFrame(s);
     twab_logChatArrival(s);
     BOOL emotes = [tweakDefaults boolForKey:TWABKeyEmotesEnabled];
@@ -2109,6 +2331,12 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
         lastState = (int)keepDeleted;
         os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Keep Deleted Messages is %{public}s", keepDeleted ? "ON" : "OFF");
     }
+#ifdef TWAB_FREEZELOG
+    if ([s rangeOfString:@" CLEARMSG #"].location != NSNotFound) {
+        extern void twab_freezeNote(NSString *what);
+        twab_freezeNote([NSString stringWithFormat:@"chat says a message was deleted (Keep Deleted Messages %@, %s)", keepDeleted ? @"on" : @"off", path]);
+    }
+#endif
     if ((!emotes && !keepDeleted) || !s.length) return nil;
     // Fast bail for non-IRC frames. Twitch IRC lines always start with
     // `@` (tagged), `:` (prefixed), or a command word — for the chat
@@ -2134,12 +2362,42 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
     NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:lines.count];
     BOOL changed = NO;
     for (NSString *line in lines) {
-        NSString *notice = keepDeleted ? twab_moderationNotice(line) : nil;
-        if (notice) { [out addObject:notice]; changed = YES; continue; }
-        if (!emotes) { [out addObject:line]; continue; }
-        twab_observeIRCLine(line);  // ROOMSTATE preload
-        NSString *mod = twab_injectIRCEmotes(line);
-        if (mod) twab_featureWorked(@"emotes-in-chat");
+        NSString *command = twab_ircCommand(line);
+        BOOL message = [command isEqualToString:@"PRIVMSG"];
+        if (!message && [line hasPrefix:@"@"] && [line rangeOfString:@" USERSTATE #"].location != NSNotFound) {
+            extern void twab_deletedMyRole(NSString *channel, BOOL moderator, BOOL broadcaster);
+            NSRange cmd = [line rangeOfString:@" USERSTATE #"];
+            NSString *tags = [line substringToIndex:[line rangeOfString:@" "].location];
+            NSString *badges = twab_extractTag(tags, @"badges");
+            twab_deletedMyRole([[line substringFromIndex:NSMaxRange(cmd)] componentsSeparatedByString:@" "].firstObject,
+                               [twab_extractTag(tags, @"mod") isEqualToString:@"1"], [badges containsString:@"broadcaster/"]);
+        }
+        // All room modes at once: a chat was joined (a change sends only that one).
+        if (!message && [line hasPrefix:@"@"] && [line rangeOfString:@" ROOMSTATE #"].location != NSNotFound &&
+            [line rangeOfString:@"slow="].location != NSNotFound && [line rangeOfString:@"subs-only="].location != NSNotFound) {
+            extern void twab_deletedChatOpened(void);
+            twab_deletedChatOpened();
+        }
+        NSString *notice = keepDeleted && [command hasPrefix:@"CLEAR"] ? twab_moderationNotice(line) : nil;
+        if (notice) {
+            // No note: a line the chat ignores, so the frame is never empty.
+            [out addObject:notice.length ? notice : @":tmi.twitch.tv PONG tmi.twitch.tv"];
+            changed = YES;
+            continue;
+        }
+        NSString *mod = nil;
+        if (emotes) {
+            if (message) mod = twab_injectIRCEmotes(line);
+            else twab_observeIRCLine(line);  // ROOMSTATE preload
+            if (mod) twab_featureWorked(@"emotes-in-chat");
+        }
+        if (keepDeleted && message && [line hasPrefix:@"@"]) {
+            // An invisible number, so the line can be found if it's deleted.
+            extern NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room, BOOL bits);
+            NSString *tags = [line substringToIndex:[line rangeOfString:@" "].location];
+            mod = twab_deletedNumberLine(mod ?: line, twab_extractTag(tags, @"id"), twab_extractTag(tags, @"room-id"),
+                                         twab_extractTag(tags, @"bits").length > 0);
+        }
         if (mod) { [out addObject:mod]; changed = YES; }
         else     { [out addObject:line]; }
     }
@@ -2229,6 +2487,7 @@ static twab_recvHandler twab_wrapHandler(twab_recvHandler h) {
 // post-processing is a no-op.
 
 static NSArray *twab_injectEmoteTokens(NSArray *tokens) {
+    TWAB_PERF("injectEmoteTokens");
     static Class textTokenCls, emoteTokenCls;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -2673,6 +2932,10 @@ NSArray<NSValue *> *twab_sentEmoteSlots(NSString *str) {
 - (BOOL)sendString:(NSString *)string error:(NSError **)error {
     if ([string isKindOfClass:NSString.class] && [string containsString:@"PRIVMSG #"])
         twab_noteSentLine(string);
+    else if ([string isKindOfClass:NSString.class] && [string containsString:@"user-emote-entitlements-v1."])
+        twab_noteGrantSubscription(self, string);
+    else if ([string isKindOfClass:NSString.class] && [string containsString:@"\"unsubscribe\""])
+        twab_noteUnsubscribed(string);
     return %orig;
 }
 %end
@@ -2812,11 +3075,13 @@ static NSString *twab_replayOwnerId(NSURLRequest *original, NSString *videoId) {
 
 // Rebuild one comment's fragments with emote fragments for custom words. The
 // message text stays byte-identical (only split), so Twitch's own emotes keep
-// their offsets; ours get real code-point from/to (inclusive end, as Twitch's
-// "emoteID;from;to" ids) into the same concatenated text.
+// their offsets; ours get from/to (inclusive end, as Twitch's "emoteID;from;to"
+// ids) into the same concatenated text, counted in UTF-8 bytes like Twitch's
+// replay offsets (unlike IRC's code points): "ку" is 0 to 3, not 0 to 1.
+static NSUInteger twab_utf8Length(NSString *s) { return [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding]; }
 static NSMutableArray *twab_replaySplitFragments(NSArray *frags, NSString *room, NSDictionary *emoteTemplate, BOOL *changed) {
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:frags.count];
-    NSUInteger pos = 0;  // code points into the whole message
+    NSUInteger pos = 0;  // bytes into the whole message
     BOOL prevEmote = NO;  // the last word was an emote (ours or Twitch's)
     NSUInteger removed = 0;  // spaces taken out before zero-width emotes
     // Emote offsets after a removed space move back by `removed`.
@@ -2834,7 +3099,7 @@ static NSMutableArray *twab_replaySplitFragments(NSArray *frags, NSString *room,
     for (id f in frags) {
         if (![f isKindOfClass:NSDictionary.class]) { [out addObject:f]; continue; }
         NSString *text = [f[@"text"] isKindOfClass:NSString.class] ? f[@"text"] : nil;
-        NSUInteger textLen = text ? twab_charCount(text, NSMakeRange(0, text.length)) : 0;
+        NSUInteger textLen = text ? twab_utf8Length(text) : 0;
         if ([f[@"emote"] isKindOfClass:NSDictionary.class] || !text.length) {
             if ([f[@"emote"] isKindOfClass:NSDictionary.class]) {
                 prevEmote = YES;
@@ -2857,10 +3122,10 @@ static NSMutableArray *twab_replaySplitFragments(NSArray *frags, NSString *room,
             m[@"emote"] = [NSNull null];
             return m;
         };
-        NSUInteger cursor = pos;  // code-point position of the current word
+        NSUInteger cursor = pos;  // byte position of the current word
         for (NSUInteger i = 0; i < words.count; i++) {
             NSString *word = words[i];
-            NSUInteger wordLen = twab_charCount(word, NSMakeRange(0, word.length));
+            NSUInteger wordLen = twab_utf8Length(word);
             NSString *fake = wordLen ? twab_fakeIdForWord_inRoom(word, room) : nil;
             if (!fake) {
                 if (wordLen) prevEmote = NO;
@@ -2959,7 +3224,7 @@ static void twab_recordReplayLine(NSDictionary *node, NSArray *frags) {
     }
     if (!ours) return;
     NSDictionary *who = [node[@"commenter"] isKindOfClass:NSDictionary.class] ? node[@"commenter"] : nil;
-    for (NSString *k in @[@"displayName", @"login"]) {
+    for (NSString *k in @[@"displayName", @"login", @"name"]) {
         NSString *name = [who[k] isKindOfClass:NSString.class] ? who[k] : nil;
         if (name.length) [twab_replayEmoteMap() setObject:ids forKey:twab_replayLineKey(name, ids.count, text)];
     }
@@ -2970,6 +3235,8 @@ NSArray<NSString *> *twab_replayEmoteIds(NSString *key) {
     return [twab_replayEmoteMap() objectForKey:key];
 }
 
+extern void twab_cosmeticsNoteReplay(NSArray<NSDictionary *> *commenters, NSTimeInterval seconds);  // TWABCosmetics.m
+
 void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(NSData *out)) {
     if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled] || !data.length) { done(data); return; }
     NSString *videoId = twab_replayVideoId(request);
@@ -2978,15 +3245,12 @@ void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(N
         if (room) {
             twab_loadChannelEmotes(room);
             // First page of a VOD can beat the channel set; give it a moment.
-            for (int i = 0; i < 25; i++) {
-                __block NSUInteger n = 0;
-                dispatch_sync(twab_emoteQueue(), ^{ n = twab_roomFakeIds()[room].count; });
-                if (n) break;
-                usleep(100000);
-            }
+            // For 7TV's answer: BTTV and FFZ are often in over a second sooner.
+            for (int i = 0; i < 25 && !twab_7tvIsIn(room); i++) usleep(100000);
         }
         id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         NSUInteger touched = 0;
+        NSMutableArray<NSDictionary *> *commenters = [NSMutableArray array];
         // Type-checked walk: error pages carry `"comments": null` (NSNull).
         id (^dictAt)(id, NSString *) = ^id(id obj, NSString *key) {
             id v = [obj isKindOfClass:NSDictionary.class] ? obj[key] : nil;
@@ -3012,8 +3276,13 @@ void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(N
             }
             if (emoteTemplate && !knownEmote) knownEmote = emoteTemplate;
             if (!emoteTemplate) emoteTemplate = knownEmote;
-            if (!emoteTemplate && typed) emoteTemplate = @{ @"__typename": @"EmbeddedEmote" };
+            // Every field the native query asks for has to be there, even when
+            // null: without setID Twitch rejected the whole page and asked
+            // again after 2, 4, 8, 16, 32 s, so chat stayed empty meanwhile.
+            if (!emoteTemplate && typed) emoteTemplate = @{ @"__typename": @"EmbeddedEmote", @"setID": [NSNull null] };
             for (id e in edges) {
+                NSDictionary *who = dictAt(dictAt(e, @"node"), @"commenter");
+                if (who) [commenters addObject:who];
                 NSString *key = nil;
                 NSMutableDictionary *msg = twab_replayFragmentsOwner(dictAt(e, @"node"), &key);
                 if (!msg || !key) continue;
@@ -3022,9 +3291,10 @@ void twab_injectReplayEmotes(NSData *data, NSURLRequest *request, void (^done)(N
                 if (changed) { msg[key] = rebuilt; touched++; twab_recordReplayLine(dictAt(e, @"node"), rebuilt); }
             }
         }
+        if (commenters.count) twab_cosmeticsNoteReplay(commenters, 1.5);
         NSData *out = touched ? ([NSJSONSerialization dataWithJSONObject:root options:0 error:nil] ?: data) : data;
         static int logs = 0;
-        if (logs < 5) { logs++;
+        if (logs < 20) { logs++;
             os_log(OS_LOG_DEFAULT, "[TWAB-Emote] replay video=%{public}@ room=%{public}@: emotes added to %lu comments",
                    videoId ?: @"?", room ?: @"?", (unsigned long)touched);
         }

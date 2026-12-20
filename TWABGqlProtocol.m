@@ -1,3 +1,4 @@
+#import "TWABPerf.h"
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 #import <stdatomic.h>
@@ -86,6 +87,7 @@ BOOL twab_gqlNeedsProxyForTokens(NSData *body) {
 @implementation TWABGqlProtocol
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    TWAB_PERF("gql canInit");
     if (![request.URL.host isEqualToString:@"gql.twitch.tv"]) return NO;
     if (![request.HTTPMethod isEqualToString:@"POST"]) return NO;
     if ([NSURLProtocol propertyForKey:kTWABHookedGql inRequest:request] ||

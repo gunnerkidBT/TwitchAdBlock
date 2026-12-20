@@ -1,3 +1,5 @@
+#import "TWABPerf.h"
+#import "TWABDefaults.h"
 #import "TWABCompat.h"
 #import <dlfcn.h>
 #import <os/log.h>
@@ -13,7 +15,6 @@
 #import "TWABProxyPool.h"
 #import "TWABRemoteProxies.h"
 
-NSBundle *tweakBundle;
 NSUserDefaults *tweakDefaults;
 TWAdBlockAssetResourceLoaderDelegate *assetResourceLoaderDelegate;
 
@@ -292,6 +293,7 @@ static void twab_checkVodPlaylistForAds(NSData *data, NSURLRequest *request) {
 }
 
 void twab_checkPlaylistForAds(NSData *data, NSURLRequest *request) {
+    TWAB_PERF("checkPlaylistForAds");
   if (!data.length || !request) return;
   twab_checkVodPlaylistForAds(data, request);
   NSString *host = request.URL.host;
@@ -364,7 +366,15 @@ static NSInteger twab_magicDurationSeconds(NSString *text) {
 }
 
 NSURLRequest *twab_fixTimeoutRequest(NSURLRequest *request) {
+    TWAB_PERF("fixTimeoutRequest");
   if (![request.URL.host isEqualToString:@"gql.twitch.tv"] || !request.HTTPBody.length) return request;
+#ifdef TWAB_FREEZELOG
+  extern void twab_freezeNoteModAction(NSString *what);
+  for (NSString *op in @[@"DeleteChatMessage", @"BanUserFromChatRoom"])
+    if ([request.HTTPBody rangeOfData:[op dataUsingEncoding:NSUTF8StringEncoding] options:0
+                                range:NSMakeRange(0, request.HTTPBody.length)].location != NSNotFound)
+      twab_freezeNoteModAction(op);
+#endif
   NSData *needle = [@"BanUserFromChatRoom" dataUsingEncoding:NSUTF8StringEncoding];
   if ([request.HTTPBody rangeOfData:needle options:0 range:NSMakeRange(0, request.HTTPBody.length)].location == NSNotFound)
     return request;
@@ -442,6 +452,7 @@ static NSURLRequest *twab_unstreamGQLBody(NSURLRequest *request) {
 }
 
 NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
+    TWAB_PERF("widenVideoListRequest");
   if (![request.URL.host isEqualToString:@"gql.twitch.tv"]) return request;
   request = twab_unstreamGQLBody(request);
   if (!request.HTTPBody.length) return request;
@@ -787,6 +798,10 @@ static NSData *twab_rewriteChatDelayBytes(NSData *data, NSURLRequest *request) {
     [out replaceCharactersInRange:[m rangeAtIndex:2] withString:@"0"];
     changed = YES;
   }
+  if (seen.count) {  // asked for each time a chat opens
+    extern void twab_deletedChatOpened(void);
+    twab_deletedChatOpened();
+  }
   static int logged;
   if (seen.count && logged++ < 20) {
     NSString *joined = [seen componentsJoinedByString:@","];
@@ -798,6 +813,7 @@ static NSData *twab_rewriteChatDelayBytes(NSData *data, NSURLRequest *request) {
 }
 
 static NSData *twab_rewriteWatchLimitBytes(NSData *data, NSURLRequest *request, NSString *via) {
+    TWAB_PERF("rewriteWatchLimitBytes");
   data = twab_rewriteDJBytes(data, request);
   data = twab_rewriteChatDelayBytes(data, request);
   if (data.length < 20 || ![tweakDefaults boolForKey:TWABKeyAdBlockEnabled] ||
@@ -1056,11 +1072,27 @@ static char twab_emoteBufferKey, twab_emoteFlushingKey, twab_emoteStartKey, twab
 
 // Hide Leaderboard: this response can arrive in several chunks, which can't be
 // edited one at a time, so it's held like an emote image and edited whole at completion.
+// Every "Name" in a GQL request's body, read in one pass and kept with the
+// request: one reply is checked for about 30 operations.
+static NSSet<NSString *> *twab_requestNames(NSURLRequest *request) {
+  static char namesKey;
+  NSSet *names = objc_getAssociatedObject(request, &namesKey);
+  if (names) return names;
+  NSMutableSet *found = [NSMutableSet set];
+  NSData *body = [request.URL.host isEqualToString:@"gql.twitch.tv"] ? request.HTTPBody : nil;
+  const char *p = body.bytes, *end = p + body.length;
+  while (p < end && (p = memchr(p, '"', end - p))) {
+    const char *s = ++p;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
+    if (p < end && *p == '"' && p > s && p - s < 80)
+      [found addObject:[[NSString alloc] initWithBytes:s length:p - s encoding:NSASCIIStringEncoding]];
+  }
+  objc_setAssociatedObject(request, &namesKey, found, OBJC_ASSOCIATION_RETAIN);
+  return found;
+}
+
 static BOOL twab_requestNamesOperation(NSURLRequest *request, NSString *operation) {
-  if (![request.URL.host isEqualToString:@"gql.twitch.tv"] || !request.HTTPBody) return NO;
-  NSString *quoted = [NSString stringWithFormat:@"\"%@\"", operation];
-  NSData *needle = [quoted dataUsingEncoding:NSUTF8StringEncoding];
-  return [request.HTTPBody rangeOfData:needle options:0 range:NSMakeRange(0, request.HTTPBody.length)].location != NSNotFound;
+  return request && [twab_requestNames(request) containsObject:operation];
 }
 
 // Emote downloads taking over a second are logged with where the time went.
@@ -1448,6 +1480,7 @@ void twab_streamRewindPrefetch(NSURLRequest *request) {
 //    other image in a fast chat.
 static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSessionTask *task,
                                    void (^complete)(void)) {
+    TWAB_PERF("completeHeldEmote");
   NSMutableData *buf = objc_getAssociatedObject(task, &twab_emoteBufferKey);
   if (task.error && twab_isEmoteImageRequest(task.originalRequest))
     twab_emoteNetEnd(task.originalRequest.URL, 0, 0, task.error, 0);
@@ -1609,13 +1642,15 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
 }
 
 static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionDataTask *dataTask) {
+    TWAB_PERF("filteredFeedData");
+  NSURLRequest *orig = dataTask.originalRequest;
   twab_checkPlaylistForAds(data, dataTask.currentRequest);
   twab_pointsCheckResponse(data, dataTask.currentRequest);
   // Wide emotes: hold 7TV/BTTV/FFZ image chunks for padding at completion
   // (only for delegates that tell us about completion, or nothing would flush).
   if (!objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
       [tweakDefaults boolForKey:TWABKeyEmotesEnabled] &&
-      twab_isEmoteImageRequest(dataTask.originalRequest) &&
+      twab_isEmoteImageRequest(orig) &&
       [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)])
     return twab_bufferEmoteChunk(data, dataTask);
   if (objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey)) return data;
@@ -1624,10 +1659,10 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   // at full length — rewriting it in place would be cut off by Content-Length.
   if ([tweakDefaults boolForKey:TWABKeyRecoverVODs] &&
       !objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
-      (twab_requestNamesOperation(dataTask.originalRequest, @"VideoByIdentifier") ||
-       twab_requestNamesOperation(dataTask.originalRequest, @"VodAccessToken") ||
-       twab_requestNamesOperation(dataTask.originalRequest, @"ProfileVideos") ||  // native profile
-       twab_requestNamesOperation(dataTask.originalRequest, @"UserVideos")) &&
+      (twab_requestNamesOperation(orig, @"VideoByIdentifier") ||
+       twab_requestNamesOperation(orig, @"VodAccessToken") ||
+       twab_requestNamesOperation(orig, @"ProfileVideos") ||  // native profile
+       twab_requestNamesOperation(orig, @"UserVideos")) &&
       [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
     objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return twab_bufferEmoteChunk(data, dataTask);
@@ -1635,54 +1670,57 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   // Custom emotes in VOD chat replay: buffer the whole comments page.
   if ([tweakDefaults boolForKey:TWABKeyEmotesEnabled] &&
       !objc_getAssociatedObject(dataTask, &twab_emoteFlushingKey) &&
-      (twab_requestNamesOperation(dataTask.originalRequest, @"VideoCommentsByContentOffset") ||
-       twab_requestNamesOperation(dataTask.originalRequest, @"VideoCommentsByCursor") ||
-       twab_requestNamesOperation(dataTask.originalRequest, @"SkylineVodChatReplayComments")) &&
+      (twab_requestNamesOperation(orig, @"VideoCommentsByContentOffset") ||
+       twab_requestNamesOperation(orig, @"VideoCommentsByCursor") ||
+       twab_requestNamesOperation(orig, @"SkylineVodChatReplayComments")) &&
       [delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
     objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return twab_bufferEmoteChunk(data, dataTask);
   }
   if ([delegate isKindOfClass:objc_getClass("RCTHTTPRequestHandler")]) {
     BOOL needHold = NO;
-    if ([tweakDefaults boolForKey:TWABKeyHideLeaderboard] &&
-        (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelLeaderboards") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"CampaignTopSupporters") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"DropChannelCampaignsProgress")))
+    if ([tweakDefaults boolForKey:TWABKeyAdBlockEnabled] && twab_requestNamesOperation(orig, @"ChannelSkins"))
+      needHold = YES;  // the sponsor strip between player and chat
+    if (!needHold && [tweakDefaults boolForKey:TWABKeyHideLeaderboard] &&
+        (twab_requestNamesOperation(orig, @"ChannelLeaderboards") ||
+         twab_requestNamesOperation(orig, @"CampaignTopSupporters") ||
+         twab_requestNamesOperation(orig, @"DropChannelCampaignsProgress")))
       needHold = YES;
     if (!needHold && [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights] &&
-        (twab_requestNamesOperation(dataTask.originalRequest, @"GetPinnedChat") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"GetOngoingHypeTrain") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"GetActivePrediction") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"GetViewablePoll") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"GetActiveGoals") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"CommunityChallengeGoals") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"PartnerPlusPublic") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"ChannelDropsCampaigns") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"DropChannelCampaignsProgress")))
+        (twab_requestNamesOperation(orig, @"GetPinnedChat") ||
+         twab_requestNamesOperation(orig, @"GetOngoingHypeTrain") ||
+         twab_requestNamesOperation(orig, @"BonusRound2026PromoTrain") ||
+         twab_requestNamesOperation(orig, @"GetActivePrediction") ||
+         twab_requestNamesOperation(orig, @"GetViewablePoll") ||
+         twab_requestNamesOperation(orig, @"GetActiveGoals") ||
+         twab_requestNamesOperation(orig, @"CommunityChallengeGoals") ||
+         twab_requestNamesOperation(orig, @"PartnerPlusPublic") ||
+         twab_requestNamesOperation(orig, @"ChannelDropsCampaigns") ||
+         twab_requestNamesOperation(orig, @"DropChannelCampaignsProgress")))
       needHold = YES;
     if (!needHold && [tweakDefaults boolForKey:TWABKeyEmotesEnabled] &&
-        twab_requestNamesOperation(dataTask.originalRequest, @"ChatEmoteSets"))
+        twab_requestNamesOperation(orig, @"ChatEmoteSets"))
       needHold = YES;
     // Profile page's "Try Ad-Free" (React Native since Twitch 32.2): every
     // request that loads the viewer's turboStatus.
     if (!needHold && [tweakDefaults boolForKey:TWABKeyHideAdFreeButton] &&
-        (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"CurrentUser") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"MwebDiscoveryFeedPreloadQuery")))
+        (twab_requestNamesOperation(orig, @"ChannelProfileShell") ||
+         twab_requestNamesOperation(orig, @"CurrentUser") ||
+         twab_requestNamesOperation(orig, @"MwebDiscoveryFeedPreloadQuery")))
       needHold = YES;
     if (!needHold && [tweakDefaults boolForKey:TWABKeyStreamRewind] &&
-        twab_requestNamesOperation(dataTask.originalRequest, @"NativeChannelLiveQuery"))
+        twab_requestNamesOperation(orig, @"NativeChannelLiveQuery"))
       needHold = YES;  // Stream Rewind: fill in the live VOD
     if (!needHold &&
-        (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileVideos") ||
-         twab_requestNamesOperation(dataTask.originalRequest, @"VideosListVideos")))
+        (twab_requestNamesOperation(orig, @"ChannelProfileVideos") ||
+         twab_requestNamesOperation(orig, @"VideosListVideos")))
       needHold = YES;  // Recover VODs: add the channel's hidden broadcasts (and the list log)
-    if (!needHold && twab_isEmoteCardRequest(dataTask.originalRequest)) needHold = YES;
+    if (!needHold && twab_isEmoteCardRequest(orig)) needHold = YES;
     // Issue #35: read the username change answer whole for its log line.
-    if (!needHold && twab_requestNamesOperation(dataTask.originalRequest, @"ChangeUsername")) needHold = YES;
+    if (!needHold && twab_requestNamesOperation(orig, @"ChangeUsername")) needHold = YES;
     // Bell menu workaround (see twab_isBellOperation): edited whole.
-    if (!needHold && (twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") ||
-                      twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser")))
+    if (!needHold && (twab_requestNamesOperation(orig, @"ChannelProfileShell") ||
+                      twab_requestNamesOperation(orig, @"FollowUser")))
       needHold = YES;
     if (needHold) {
       objc_setAssociatedObject(dataTask, &twab_wholeResponseHeldKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1696,9 +1734,9 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
       ![tweakDefaults boolForKey:TWABKeyHideStories] &&
       ![tweakDefaults boolForKey:TWABKeyHideAdFreeButton] &&
       ![tweakDefaults boolForKey:TWABKeyHideCommunityHighlights] &&
-      !twab_requestNamesOperation(dataTask.originalRequest, @"ChannelProfileShell") &&
-      !twab_requestNamesOperation(dataTask.originalRequest, @"FollowUser") &&
-      !twab_requestNamesOperation(dataTask.originalRequest, @"ChangeUsername")) return data;
+      !twab_requestNamesOperation(orig, @"ChannelProfileShell") &&
+      !twab_requestNamesOperation(orig, @"FollowUser") &&
+      !twab_requestNamesOperation(orig, @"ChangeUsername")) return data;
   return [data twab_responseDataForRequest:dataTask.currentRequest];
 }
 
@@ -2144,6 +2182,7 @@ static void twab_moveAboveChat(UIView *view, CGFloat shift) {
 // (which runs on every scroll).
 static char twab_scrollMaskKey;
 static void twab_updateScrollMask(UIScrollView *scroll) {
+    TWAB_PERF("updateScrollMask");
   CALayer *m = objc_getAssociatedObject(scroll, &twab_scrollMaskKey);
   CGFloat extra = [objc_getAssociatedObject(scroll, &twab_touchExtensionKey) doubleValue];
   if (!m) return;
@@ -2168,6 +2207,7 @@ static BOOL twab_isShown(UIView *v) {
 static void twab_restoreDecluttered(UIView *view);
 
 static void twab_collapseChannelBar(UIView *changed) {
+    TWAB_PERF("collapseChannelBar");
   // A collapse queued (dispatch_async) before the switch went off must not
   // run after the undo.
   if (![tweakDefaults boolForKey:TWABKeyHideChannelBar]) return;
@@ -2336,6 +2376,7 @@ static void twab_collapseChannelBar(UIView *changed) {
 }
 
 static BOOL twab_pointInExtendedTop(UIView *view, CGPoint point) {
+    TWAB_PERF("pointInExtendedTop");
   CGFloat extra = [objc_getAssociatedObject(view, &twab_touchExtensionKey) doubleValue];
   if (extra <= 0) return NO;
   CGRect bounds = view.bounds;
@@ -2390,6 +2431,7 @@ static int twab_undoBarOnView(UIView *view) {
 // For views as they lay out or come back on screen while the switch is off:
 // a stream screen in another tab or a recycled view wasn't reached by the walk.
 static void twab_undoBarIfNeeded(UIView *view) {
+    TWAB_PERF("undoBarIfNeeded");
   if (twab_barCollapsed && ![tweakDefaults boolForKey:TWABKeyHideChannelBar]) twab_undoBarOnView(view);
 }
 
@@ -3020,11 +3062,26 @@ static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, 
 
 extern NSAttributedString *twab_cosmeticsApply(NSAttributedString *s);  // TWABCosmetics.m
 extern void twab_cosmeticsAfterDraw(NSLayoutManager *lm, NSRange glyphs, CGPoint origin);
+// Keep Deleted Messages' red highlight (TWABDeleted.m)
+extern void twab_deletedDrawStart(void);
+extern void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin);
+extern void twab_deletedDrawEnd(UIView *textView);
+extern void twab_deletedLayout(UIView *para);
+extern void twab_deletedClear(UIView *para);
 
 %hook NSLayoutManager
 - (void)drawGlyphsForGlyphRange:(NSRange)glyphsToShow atPoint:(CGPoint)origin {
   %orig;
   twab_cosmeticsAfterDraw(self, glyphsToShow, origin);
+  twab_deletedDrawText(self, glyphsToShow, origin);
+}
+%end
+
+%hook RCTParagraphTextView
+- (void)drawRect:(CGRect)rect {
+  twab_deletedDrawStart();
+  %orig;
+  twab_deletedDrawEnd((UIView *)self);
 }
 %end
 
@@ -3045,6 +3102,7 @@ static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig);
 %end
 
 static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig) {
+    TWAB_PERF("chatLayoutText");
   NSAttributedString *result = twab_emoteCardLabelText(orig);
   if (result.length) {
     twab_widenMarkedAttachments(result);
@@ -3081,6 +3139,14 @@ static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig) {
 // The emote card's label is swapped when drawn (above); VoiceOver reads the
 // view's accessibility text instead, which still said "Twitch Global Emote".
 %hook RCTParagraphComponentView
+- (void)layoutSubviews {
+  %orig;
+  twab_deletedLayout((UIView *)self);
+}
+- (void)prepareForRecycle {
+  twab_deletedClear((UIView *)self);
+  %orig;
+}
 - (NSString *)accessibilityLabel {
   NSString *s = %orig;
   if (!s.length || s.length > 48) return s;
@@ -3090,6 +3156,60 @@ static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig) {
 }
 %end
 
+
+// ─── Pop-ups iOS refused to show ────────────────────────────────────────────
+// React Native marks a pop-up (RN Modal) as shown before asking iOS to show
+// it, once. iOS refuses while another one, such as the long-press menu, is
+// opening or closing; the pop-up then never appears, but its host view stays
+// over the whole screen and takes every tap. Reported after deleting a chat
+// message (iOS 18.7, the viewer card's sheet): the app looked frozen.
+// The content lives in the pop-up's own view controller, so the host itself
+// never needs touches, and a refused pop-up is closed the way a swipe would.
+@interface RCTModalHostViewComponentView : UIView
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)controller;  // emits onRequestClose
+@end
+
+#ifdef TWAB_TEST_SERVER
+BOOL twab_testRefuseModal;  // TWABTestHook.m: act as if iOS refused the next one
+#endif
+
+static void twab_checkModalShown(UIView *host, UIViewController *vc, int tries) {
+  __weak UIView *weakHost = host;
+  __weak UIViewController *weakVC = vc;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    RCTModalHostViewComponentView *h = (RCTModalHostViewComponentView *)weakHost;
+    UIViewController *v = weakVC;
+    if (!h.window || !v || v.presentingViewController) return;  // closed already, or showing
+    os_log(OS_LOG_DEFAULT, "[TWAB-Modal] %{public}@ was never shown by iOS: closing it (%d)",
+           h.accessibilityIdentifier.length ? h.accessibilityIdentifier : @"pop-up", tries);
+#ifdef TWAB_FREEZELOG
+    extern void twab_freezeNote(NSString *what);
+    twab_freezeNote([NSString stringWithFormat:@"pop-up %@ was never shown by iOS: closing it (%d)",
+                                               h.accessibilityIdentifier ?: @"?", tries]);
+#endif
+    if ([h respondsToSelector:@selector(presentationControllerDidAttemptToDismiss:)])
+      [h presentationControllerDidAttemptToDismiss:nil];
+    if (tries < 3) twab_checkModalShown(h, v, tries + 1);
+  });
+}
+
+%hook RCTModalHostViewComponentView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+  return nil;
+}
+- (void)presentViewController:(UIViewController *)vc animated:(BOOL)animated completion:(void (^)(void))completion {
+#ifdef TWAB_TEST_SERVER
+  if (twab_testRefuseModal) {
+    twab_testRefuseModal = NO;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Test] refused pop-up %{public}@", ((UIView *)self).accessibilityIdentifier ?: @"?");
+    twab_checkModalShown((UIView *)self, vc, 1);
+    return;
+  }
+#endif
+  %orig;
+  twab_checkModalShown((UIView *)self, vc, 1);
+}
+%end
 
 static BOOL twab_isInsideChatMessageList(UIView *view) {
   for (UIView *v = view.superview; v; v = v.superview) {
@@ -3132,6 +3252,7 @@ static void twab_scaleEmoteIfNeeded(UIView *view);
 // square, so they're unaffected. (Checked on the image itself: wrapping RN's
 // image-loaded callback to tag our images crashed on device.)
 static void twab_fitTaggedEmoteImage(UIImageView *iv) {
+    TWAB_PERF("fitTaggedEmoteImage");
   static Class animCls;
   if (!animCls) animCls = objc_getClass("RCTUIImageViewAnimated");
   if (!animCls || ![iv isKindOfClass:animCls]) return;
@@ -3225,6 +3346,7 @@ static void twab_rehideTrayButton(UIView *view) {
 %hook RCTViewComponentView
 - (void)setAccessibilityIdentifier:(NSString *)identifier {
   %orig;
+  TWAB_PERF("RCTView setAccessibilityIdentifier");
   UIView *view = (UIView *)self;
   if ([identifier isEqualToString:@"chat-message-region"]) twab_settingsStreamOpened();
   if ([identifier isEqualToString:@"channel-points-reward-grid"] ||
@@ -3266,6 +3388,7 @@ static void twab_rehideTrayButton(UIView *view) {
 }
 - (void)updateLayoutMetrics:(const void *)layoutMetrics oldLayoutMetrics:(const void *)oldLayoutMetrics {
   %orig;
+  TWAB_PERF("RCTView updateLayoutMetrics");
   UIView *view = (UIView *)self;
   twab_undoBarIfNeeded(view);
   // A wide emote's slot can widen after its image was laid out.
@@ -3689,6 +3812,7 @@ static void twab_layoutWideEmote(UIView *view) {
 }
 
 static void twab_scaleEmoteIfNeeded(UIView *view) {
+    TWAB_PERF("scaleEmoteIfNeeded");
   for (UIView *sub in view.subviews)
     if ([sub isKindOfClass:[UIImageView class]]) twab_fitTaggedEmoteImage((UIImageView *)sub);
   UIView *wrapper = view.superview;
@@ -3827,6 +3951,7 @@ static BOOL twab_emotesOnCached(void) {
 }
 
 static void twab_syncAnimatedFrame(RCTUIImageViewAnimated *v, CADisplayLink *link) {
+    TWAB_PERF("syncAnimatedFrame");
   if (!twab_emotesOnCached()) return;
   // A frame not decoded yet: RN waits for it; resync once it's there.
   if (v.bufferMiss) return;
@@ -4759,6 +4884,12 @@ static void twab_noteEmoteTap(UIWindow *window, UIEvent *event) {
 
 %hook UIWindow
 - (void)sendEvent:(UIEvent *)event {
+#ifdef TWAB_FREEZELOG
+    if (event.type == UIEventTypeTouches) {
+        extern void twab_freezeNoteTouch(UIWindow *window, UITouch *t);
+        for (UITouch *t in event.allTouches) twab_freezeNoteTouch((UIWindow *)self, t);
+    }
+#endif
     if (event.type == UIEventTypeTouches) twab_noteEmoteTap((UIWindow *)self, event);
     if (event.type == UIEventTypeTouches) {
         extern void twab_timeoutNoteTouch(UIView *view);
@@ -5285,12 +5416,7 @@ static void twab_handleAdFree(void) {
            (void **)&orig_swift_unknownObjectWeakLoadStrong},
       },
       2);
-  tweakBundle = [NSBundle bundleWithPath:[NSBundle.mainBundle pathForResource:@"TwitchAdBlock"
-                                                                       ofType:@"bundle"]];
-  if (!tweakBundle)
-    tweakBundle = [NSBundle
-        bundleWithPath:ROOT_PATH_NS(@"/Library/Application Support/TwitchAdBlock.bundle")];
-  tweakDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.level3tjg.twitchadblock"];
+  tweakDefaults = [[TWABDefaults alloc] initWithSuiteName:@"com.level3tjg.twitchadblock"];
   if (![tweakDefaults objectForKey:TWABKeyAdBlockEnabled])
     [tweakDefaults setBool:YES forKey:TWABKeyAdBlockEnabled];
   if (![tweakDefaults objectForKey:TWABKeyAdBlockProxyEnabled])
