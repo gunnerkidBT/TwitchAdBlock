@@ -14,7 +14,8 @@ extern NSUserDefaults *tweakDefaults;
 
 static NSString *twab_reqPathKind(NSURL *url) {
     NSString *path = url.path ?: @"";
-    if ([path hasPrefix:@"/api/channel/hls/"]) return @"live master playlist";
+    // Also /api/v2/channel/hls/, which some channels use (32.5).
+    if ([url.host hasPrefix:@"usher."] && [path containsString:@"/channel/hls/"]) return @"live master playlist";
     if ([url.host hasPrefix:@"usher."] && [path containsString:@"/vod/"]) return @"VOD master playlist";
     if ([path hasPrefix:@"/v1/playlist/"]) return @"playlist";
     if ([path hasPrefix:@"/v1/segment/"]) return @"segment";
@@ -59,6 +60,16 @@ static NSString *twab_cpuSummary(double cpu, double wall) {
     return [NSString stringWithFormat:@"CPU %.0f s (%.1f s per minute)", cpu, wall > 1 ? cpu / wall * 60 : 0];
 }
 static NSUInteger twab_streamProxied, twab_streamNotRouted, twab_streamAdPlaylists;
+static NSUInteger twab_streamPlaylists, twab_streamChecked;  // requested, and read for ads
+
+// "with ad markers 0 (61 of 61 playlists checked)", or that nothing was checked:
+// a plain 0 looked ad-free with the proxy off, when no playlist had been read.
+static NSString *twab_adSummaryLocked(void) {
+    if (!twab_streamChecked) return @"ads not checked (no playlist went through a proxy)";
+    return [NSString stringWithFormat:@"with ad markers %lu (%lu of %lu playlists checked)",
+            (unsigned long)twab_streamAdPlaylists, (unsigned long)twab_streamChecked,
+            (unsigned long)MAX(twab_streamPlaylists, twab_streamChecked)];
+}
 
 static NSObject *twab_reqLock(void) {
     static NSObject *lock;
@@ -89,9 +100,9 @@ static void twab_endStreamLocked(NSString *why) {
     twab_flushRequestSummaryLocked();
     if (!twab_streamName) return;
     double wall = CFAbsoluteTimeGetCurrent() - twab_streamStart;
-    os_log(OS_LOG_DEFAULT, "[TWAB-Stream] left %{public}@ after %.0f s (%{public}s): playlists via proxy %lu, not routed %lu, with ad markers %lu, %{public}@",
+    os_log(OS_LOG_DEFAULT, "[TWAB-Stream] left %{public}@ after %.0f s (%{public}s): requests via proxy %lu, not routed %lu, %{public}@, %{public}@",
            twab_streamName, wall, why.UTF8String,
-           (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted, (unsigned long)twab_streamAdPlaylists,
+           (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted, twab_adSummaryLocked(),
            twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall));
     twab_streamName = nil;
     // The emote image counts are header-only (not logged as they change), so
@@ -120,12 +131,15 @@ void twab_logRequest(NSString *via, NSURL *url) {
                 twab_streamStart = CFAbsoluteTimeGetCurrent();
                 twab_streamCPUStart = twab_cpuSeconds();
                 twab_streamProxied = twab_streamNotRouted = twab_streamAdPlaylists = 0;
+                twab_streamPlaylists = twab_streamChecked = 0;
                 [twab_reqSeen removeAllObjects];
                 os_log(OS_LOG_DEFAULT, "[TWAB-Stream] opened %{public}@", name);
             }
         }
         if (proxied) twab_streamProxied++;
         if (notRouted) twab_streamNotRouted++;
+        // Every playlist passes this hook first, whether it is then routed or not.
+        if ([via isEqualToString:@"__NSURLSessionLocal"] && [pathKind isEqualToString:@"playlist"]) twab_streamPlaylists++;
         NSString *kind = [NSString stringWithFormat:@"%@ %@ %@", via, pathKind, twab_reqHostKind(url.host)];
         if (master || notRouted || ![twab_reqSeen containsObject:kind]) {
             [twab_reqSeen addObject:kind];
@@ -138,8 +152,11 @@ void twab_logRequest(NSString *via, NSURL *url) {
     }
 }
 
-void twab_noteAdPlaylist(void) {
-    @synchronized (twab_reqLock()) { twab_streamAdPlaylists++; }
+void twab_notePlaylistChecked(BOOL hasAds) {
+    @synchronized (twab_reqLock()) {
+        twab_streamChecked++;
+        if (hasAds) twab_streamAdPlaylists++;
+    }
 }
 
 // ─── Session events ──────────────────────────────────────────────────────────
@@ -301,10 +318,10 @@ __attribute__((constructor)) static void twab_statusInit(void) {
         @synchronized (twab_reqLock()) {
             if (!twab_streamName) return @"none open";
             double wall = CFAbsoluteTimeGetCurrent() - twab_streamStart;
-            return [NSString stringWithFormat:@"%@ for %.0f s, playlists via proxy %lu, not routed %lu, with ad markers %lu, %@",
+            return [NSString stringWithFormat:@"%@ for %.0f s, requests via proxy %lu, not routed %lu, %@, %@",
                     twab_streamName, wall,
                     (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted,
-                    (unsigned long)twab_streamAdPlaylists, twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall)];
+                    twab_adSummaryLocked(), twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall)];
         }
     });
     // Screen changes as they happen (cheap: checked once a second, logged on change).

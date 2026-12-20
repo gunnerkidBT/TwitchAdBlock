@@ -9,8 +9,10 @@
 // proxy", "NOT routed"…).
 void twab_logRequest(NSString *via, NSURL *url);
 
-// A playlist with ad markers was seen (counted into the stream summary).
-void twab_noteAdPlaylist(void);
+// A stream playlist was read for ad markers (counted into the stream summary).
+// Only playlists that go through a proxy can be read; direct ones go straight
+// to the video engine.
+void twab_notePlaylistChecked(BOOL hasAds);
 
 // ─── Status snapshot ────────────────────────────────────────────────────────
 // Each feature registers a one-line summary of where it stands (what's loaded,

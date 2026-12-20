@@ -316,8 +316,11 @@ void twab_checkPlaylistForAds(NSData *data, NSURLRequest *request) {
   NSString *marker = nil;
   for (NSString *m in @[@"stitched-ad", @"SCTE35-OUT", @"X-TV-TWITCH-AD", @"CLASS=\"twitch-ad", @"video-weaver"])
     if ([text containsString:m]) { marker = m; break; }
+  // Once per playlist: long ones arrive in pieces, and usher's list of
+  // qualities never has ad markers.
+  if (marker || ([text hasPrefix:@"#EXTM3U"] && ![host isEqualToString:@"usher.ttvnw.net"]))
+    twab_notePlaylistChecked(marker != nil);
   if (!marker) return;
-  twab_noteAdPlaylist();
   uint64_t count = atomic_fetch_add(&twab_adDetectCount, 1) + 1;
   double now = CFAbsoluteTimeGetCurrent();
   double last = atomic_exchange(&twab_lastAdLogTime, now);
