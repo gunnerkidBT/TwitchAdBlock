@@ -43,6 +43,15 @@ BOOL twab_isAdHost(NSString *host) {
   return NO;
 }
 
+// What a blocked ad request was for, so a log shows which ad it would have been.
+// The stream banners (JS SkylineBannerAd and StreamDisplayAd, 32.5) both load
+// through /ads with an "sdaseq" number. Never the rest of the query.
+NSString *twab_adRequestKind(NSURL *url) {
+  if (![url.host isEqualToString:@"edge.ads.twitch.tv"]) return url.host ?: @"?";
+  NSString *kind = [url.query containsString:@"sdaseq="] ? @" (stream banner)" : @"";
+  return [NSString stringWithFormat:@"%@%@%@", url.host, url.path ?: @"", kind];
+}
+
 // Block Tracking: Twitch's usage analytics, crash/usage reporting SDKs, audience
 // measurement and ad-verification (Open Measurement) hosts. Found in the 32.2
 // app. Not blocked on purpose: branch.io (share links open the app through it),
@@ -547,7 +556,7 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request) {
   if (untracked) return %orig(untracked);
   if (![tweakDefaults boolForKey:TWABKeyAdBlockEnabled]) return %orig;
   if (twab_isAdHost(request.URL.host)) {
-    os_log(OS_LOG_DEFAULT, "[TWAB-Rewind-Ads] blocked ad host %{public}@", request.URL.host);
+    os_log(OS_LOG_DEFAULT, "[TWAB-Rewind-Ads] blocked ad host %{public}@", twab_adRequestKind(request.URL));
     return nil;
   }
   if (![request isKindOfClass:NSMutableURLRequest.class]) request = request.mutableCopy;

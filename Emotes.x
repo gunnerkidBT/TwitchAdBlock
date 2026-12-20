@@ -55,6 +55,7 @@
 // Forward declarations for host matchers defined in Tweak.x — needed by
 // the consolidated __NSURLSessionLocal hook below.
 extern BOOL twab_isAdHost(NSString *host);
+extern NSString *twab_adRequestKind(NSURL *url);
 extern NSURLRequest *twab_trackingBlockedRequest(NSURLRequest *request);
 extern NSURLRequest *twab_markHookedGql(NSURLRequest *request);  // TWABGqlProtocol.m
 extern void twab_streamRewindPrefetch(NSURLRequest *request);
@@ -1471,7 +1472,7 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
 
     if (adBlockOn && twab_isAdHost(request.URL.host)) {
         twab_featureWorked(@"ad-hosts-blocked");
-        os_log(OS_LOG_DEFAULT, "[TWAB-Rewind-Ads] blocked ad host %{public}@", request.URL.host);
+        os_log(OS_LOG_DEFAULT, "[TWAB-Rewind-Ads] blocked ad host %{public}@", twab_adRequestKind(request.URL));
         return nil;
     }
 
