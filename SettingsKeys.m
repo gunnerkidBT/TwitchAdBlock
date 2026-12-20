@@ -151,10 +151,9 @@ BOOL twab_userIsAdExempt(NSString *queryString) {
 BOOL twab_channelIsWhitelisted(NSURL *usherURL) {
     NSString *raw = [tweakDefaults stringForKey:TWABKeyProxyWhitelist];
     if (!raw.length) return NO;
-    NSArray *comps = usherURL.pathComponents;
-    // /api/channel/hls/<name>.m3u8 → pathComponents: ["/","api","channel","hls","<name>.m3u8"]
-    if (comps.count < 5) return NO;
-    NSString *channel = [comps[4] stringByDeletingPathExtension].lowercaseString;
+    // /api/channel/hls/<name>.m3u8, or /api/v2/channel/hls/<name>.m3u8 (some channels, 32.5)
+    if (![usherURL.path containsString:@"/channel/hls/"]) return NO;
+    NSString *channel = usherURL.lastPathComponent.stringByDeletingPathExtension.lowercaseString;
     if (!channel.length) return NO;
     for (NSString *entry in [raw componentsSeparatedByString:@","]) {
         NSString *trimmed = [entry stringByTrimmingCharactersInSet:

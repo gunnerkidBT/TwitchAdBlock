@@ -5,6 +5,11 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## Next version
+
+**Skip Proxy for Channels works on every channel.** Some channels load
+their stream from a newer Twitch address, and the list had no effect on them.
+
 ## v0.1.38 — December 20, 2026
 
 **Fix for the app not responding after deleting a chat message.** On some
