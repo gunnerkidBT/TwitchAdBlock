@@ -4,6 +4,7 @@
 #import <os/log.h>
 #import <stdatomic.h>
 #import "SettingsKeys.h"
+#import "TWABLogTools.h"
 
 // ─── Default Quality ─────────────────────────────────────────────────────────
 // Twitch saves a quality picked by hand, but drops it as soon as a stream
@@ -20,7 +21,12 @@ extern NSUserDefaults *tweakDefaults;
 @property (nonatomic, readonly) NSArray *sourceGroups;  // strings, or IVSSourceGroup
 @end
 
+// CMTime's layout, so CoreMedia needn't be linked.
+typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } TWABTime;
+
 @interface IVSPlayer : NSObject
+@property (nonatomic, readonly) TWABTime liveLatency;  // invalid (flags & 1 == 0) on VODs
+@property (nonatomic, readonly) float playbackRate;
 @property (nonatomic, readonly) NSArray<IVSQuality *> *qualities;
 @property (nonatomic, readonly) IVSQuality *quality;
 @property (nonatomic, readonly) id sourceGroup;  // IVSSourceGroup on 32.3, not a string
@@ -49,6 +55,11 @@ extern NSUserDefaults *tweakDefaults;
 @property (nonatomic) NSInteger manualLines;    // what was picked; 0 = Auto / audio
 @property (nonatomic) int reapplies;
 @property (nonatomic, weak) TwitchIVSPlayerView *view;
+// Playback log (main thread): stalls after the first frame, and falling behind live.
+@property (nonatomic) BOOL played;
+@property (nonatomic) CFAbsoluteTime bufferingSince;
+@property (nonatomic) double lowLatency, lastRate;
+@property (nonatomic) BOOL behind;
 @end
 @implementation TWABQualityState
 @end
@@ -317,17 +328,90 @@ static void twab_viewChanged(TwitchIVSPlayerView *view) {
 }
 %end
 
+// ─── Playback log ────────────────────────────────────────────────────────────
+// Choppy or out-of-sync playback left no trace in the log. This logs each stall
+// after the first frame, and the stream falling behind live and catching up
+// (the player speeds up to catch up, which looks choppy). Counts go into the
+// stream summary.
+
+static double twab_liveLatency(IVSPlayer *player) {
+  if (![player respondsToSelector:@selector(liveLatency)]) return 0;
+  TWABTime t = player.liveLatency;
+  if (!(t.flags & 1) || t.timescale <= 0) return 0;
+  return (double)t.value / t.timescale;
+}
+
+static void twab_resetPlayback(TWABQualityState *s) {
+  s.played = NO;
+  s.bufferingSince = 0;
+  s.lowLatency = 0;
+  s.lastRate = 1;
+  s.behind = NO;
+}
+
+static void twab_playbackStateChanged(IVSPlayer *player, int state) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    TWABQualityState *s = twab_qualityState(player);
+    if (state == 2 && s.played && !s.bufferingSince) s.bufferingSince = CFAbsoluteTimeGetCurrent();  // buffering
+    if (state != 3) return;  // playing
+    if (s.bufferingSince) {
+      double secs = CFAbsoluteTimeGetCurrent() - s.bufferingSince;
+      s.bufferingSince = 0;
+      os_log(OS_LOG_DEFAULT, "[TWAB-Play] %{public}@ stalled %.1f s (quality %{public}@, live latency %.1f s)",
+             s.content ?: @"stream", secs, twab_qName(player.quality) ?: @"-", twab_liveLatency(player));
+      twab_notePlayerStall(secs);
+    }
+    s.played = YES;
+  });
+}
+
+// Every 5 s, for players on screen: latency well above the stream's lowest
+// means it fell behind; the playback speed shows the player catching up.
+static void twab_checkPlayback(void) {
+  for (TwitchIVSPlayerView *v in twab_playerViews().allObjects) {
+    if (!v.window) continue;
+    IVSPlayer *player = twab_playerInView(v, 4);
+    if (!player) continue;
+    TWABQualityState *s = objc_getAssociatedObject(player, &twab_qualityStateKey);
+    if (!s.played || s.bufferingSince) continue;
+    double lat = twab_liveLatency(player);
+    if (lat > 0) {
+      if (!s.lowLatency || lat < s.lowLatency) s.lowLatency = lat;
+      if (!s.behind && lat > s.lowLatency + 2) {
+        s.behind = YES;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Play] %{public}@ fell behind: live latency %.1f s (lowest %.1f s)",
+               s.content ?: @"stream", lat, s.lowLatency);
+        twab_notePlayerBehind();
+      } else if (s.behind && lat < s.lowLatency + 1) {
+        s.behind = NO;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Play] %{public}@ caught up: live latency %.1f s", s.content ?: @"stream", lat);
+      }
+    }
+    if ([player respondsToSelector:@selector(playbackRate)]) {
+      double rate = player.playbackRate;
+      if (rate > 0 && fabs(rate - s.lastRate) >= 0.01) {
+        os_log(OS_LOG_DEFAULT, "[TWAB-Play] %{public}@ playback speed %.2fx (live latency %.1f s)",
+               s.content ?: @"stream", rate, lat);
+        s.lastRate = rate;
+      }
+    }
+  }
+}
+
 %hook IVSPlayer
 - (void)load:(NSURL *)url configuration:(id)configuration {
   twab_qualityState(self).loading = YES;
+  dispatch_async(dispatch_get_main_queue(), ^{ twab_resetPlayback(twab_qualityState(self)); });
   %orig;
 }
 - (void)loadSource:(id)source configuration:(id)configuration {
   twab_qualityState(self).loading = YES;
+  dispatch_async(dispatch_get_main_queue(), ^{ twab_resetPlayback(twab_qualityState(self)); });
   %orig;
 }
 - (void)onStateChanged:(int)state {
   %orig;
+  twab_playbackStateChanged((IVSPlayer *)self, state);
   if (state != 1 && state != 3) return;  // ready, playing
   twab_qualityState(self).loading = NO;
   twab_playerReady((IVSPlayer *)self);
@@ -359,4 +443,9 @@ static void twab_viewChanged(TwitchIVSPlayerView *view) {
     atomic_store(&twab_onCellular, nw_path_uses_interface_type(path, nw_interface_type_cellular));
   });
   nw_path_monitor_start(monitor);
+  static dispatch_source_t playTimer;
+  playTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  dispatch_source_set_timer(playTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
+  dispatch_source_set_event_handler(playTimer, ^{ twab_checkPlayback(); });
+  dispatch_resume(playTimer);
 }

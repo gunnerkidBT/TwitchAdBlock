@@ -61,6 +61,14 @@ static NSString *twab_cpuSummary(double cpu, double wall) {
 }
 static NSUInteger twab_streamProxied, twab_streamNotRouted, twab_streamAdPlaylists;
 static NSUInteger twab_streamPlaylists, twab_streamChecked;  // requested, and read for ads
+static NSUInteger twab_streamStalls, twab_streamBehind;
+static double twab_streamStallSeconds;
+
+// "stalls 2 (3.4 s), fell behind 1"
+static NSString *twab_playSummaryLocked(void) {
+    return [NSString stringWithFormat:@"stalls %lu (%.1f s), fell behind %lu",
+            (unsigned long)twab_streamStalls, twab_streamStallSeconds, (unsigned long)twab_streamBehind];
+}
 
 // "with ad markers 0 (61 of 61 playlists checked)", or that nothing was checked:
 // a plain 0 looked ad-free with the proxy off, when no playlist had been read.
@@ -100,9 +108,9 @@ static void twab_endStreamLocked(NSString *why) {
     twab_flushRequestSummaryLocked();
     if (!twab_streamName) return;
     double wall = CFAbsoluteTimeGetCurrent() - twab_streamStart;
-    os_log(OS_LOG_DEFAULT, "[TWAB-Stream] left %{public}@ after %.0f s (%{public}s): requests via proxy %lu, not routed %lu, %{public}@, %{public}@",
+    os_log(OS_LOG_DEFAULT, "[TWAB-Stream] left %{public}@ after %.0f s (%{public}s): requests via proxy %lu, not routed %lu, %{public}@, %{public}@, %{public}@",
            twab_streamName, wall, why.UTF8String,
-           (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted, twab_adSummaryLocked(),
+           (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted, twab_adSummaryLocked(), twab_playSummaryLocked(),
            twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall));
     twab_streamName = nil;
     // The emote image counts are header-only (not logged as they change), so
@@ -132,6 +140,8 @@ void twab_logRequest(NSString *via, NSURL *url) {
                 twab_streamCPUStart = twab_cpuSeconds();
                 twab_streamProxied = twab_streamNotRouted = twab_streamAdPlaylists = 0;
                 twab_streamPlaylists = twab_streamChecked = 0;
+                twab_streamStalls = twab_streamBehind = 0;
+                twab_streamStallSeconds = 0;
                 [twab_reqSeen removeAllObjects];
                 os_log(OS_LOG_DEFAULT, "[TWAB-Stream] opened %{public}@", name);
             }
@@ -157,6 +167,17 @@ void twab_notePlaylistChecked(BOOL hasAds) {
         twab_streamChecked++;
         if (hasAds) twab_streamAdPlaylists++;
     }
+}
+
+void twab_notePlayerStall(double seconds) {
+    @synchronized (twab_reqLock()) {
+        twab_streamStalls++;
+        twab_streamStallSeconds += seconds;
+    }
+}
+
+void twab_notePlayerBehind(void) {
+    @synchronized (twab_reqLock()) { twab_streamBehind++; }
 }
 
 // ─── Session events ──────────────────────────────────────────────────────────
@@ -318,10 +339,10 @@ __attribute__((constructor)) static void twab_statusInit(void) {
         @synchronized (twab_reqLock()) {
             if (!twab_streamName) return @"none open";
             double wall = CFAbsoluteTimeGetCurrent() - twab_streamStart;
-            return [NSString stringWithFormat:@"%@ for %.0f s, requests via proxy %lu, not routed %lu, %@, %@",
+            return [NSString stringWithFormat:@"%@ for %.0f s, requests via proxy %lu, not routed %lu, %@, %@, %@",
                     twab_streamName, wall,
                     (unsigned long)twab_streamProxied, (unsigned long)twab_streamNotRouted,
-                    twab_adSummaryLocked(), twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall)];
+                    twab_adSummaryLocked(), twab_playSummaryLocked(), twab_cpuSummary(twab_cpuSeconds() - twab_streamCPUStart, wall)];
         }
     });
     // Screen changes as they happen (cheap: checked once a second, logged on change).

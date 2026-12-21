@@ -14,6 +14,11 @@ void twab_logRequest(NSString *via, NSURL *url);
 // to the video engine.
 void twab_notePlaylistChecked(BOOL hasAds);
 
+// The player stalled after it had started, or fell behind live (both counted
+// into the stream summary).
+void twab_notePlayerStall(double seconds);
+void twab_notePlayerBehind(void);
+
 // ─── Status snapshot ────────────────────────────────────────────────────────
 // Each feature registers a one-line summary of where it stands (what's loaded,
 // what's still waiting, what failed). Changed lines are logged as
