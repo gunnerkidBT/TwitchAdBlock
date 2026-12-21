@@ -58,10 +58,15 @@ static NSDictionary *twab_cosPost(NSString *query) {
 // Lines already on screen were drawn before 7TV answered: ask Twitch's text
 // views to draw again, which paints the names (twab_cosmeticsAfterDraw).
 static void twab_cosRedrawSoon(void) {
+    // At most one redraw every 3 s: each one redraws every chat line on the
+    // main thread, and back-to-back ones made the stream stutter.
     static BOOL scheduled;
+    static CFAbsoluteTime lastRedraw;
     if (scheduled) return;
     scheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    double wait = MAX(0.3, 3.0 - (CFAbsoluteTimeGetCurrent() - lastRedraw));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        lastRedraw = CFAbsoluteTimeGetCurrent();
         dispatch_async(twab_cosQueue(), ^{ scheduled = NO; });
         Class para = NSClassFromString(@"RCTParagraphComponentView");
         if (!para) return;

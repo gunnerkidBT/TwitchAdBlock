@@ -7,6 +7,10 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**Smoother streams with 7TV Paints on.** When new paints arrived, chat redrew
+every line several times in a few seconds, which could make the stream stutter.
+Now it redraws at most once every 3 seconds.
+
 **Skip Proxy for Channels works on every channel.** Some channels load
 their stream from a newer Twitch address, and the list had no effect on them.
 
