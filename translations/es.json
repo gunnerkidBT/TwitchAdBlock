@@ -1,4 +1,8 @@
 {
+ "reply.ok": "OK",
+ "reply.title": "Respondiendo a @%@",
+ "reply.titlenoname": "Respondiendo a",
+ "reply.unknown": "Esta respuesta ya estaba en el chat cuando lo abriste, así que el mensaje al que responde no está disponible.",
  "settings.7tvcosmetics.desc": "Muestra los colores, patrones y emblemas que los usuarios de 7TV eligen para su nombre en el chat. Consulta a 7TV por las personas que chatean, así que usa algunos datos más. Necesita Emoticonos de terceros activado.",
  "settings.7tvcosmetics.title": "Nombres con estilo de 7TV",
  "settings.adblock.desc": "Bloquea los anuncios de vídeo, los banners y los del feed.",
@@ -80,6 +84,8 @@
  "settings.launch.opt.livechannels": "Canales en directo",
  "settings.launch.opt.profile": "Perfil",
  "settings.launch.title": "Pantalla de inicio",
+ "settings.mentions.desc": "Muestra con un resaltado verde los mensajes que te responden o te @mencionan.",
+ "settings.mentions.title": "Resaltar respuestas y menciones",
  "settings.ok": "Aceptar",
  "settings.page.adblock.desc": "Bloquea anuncios y rastreo, y envía los streams a través de un proxy.",
  "settings.page.chat.desc": "Emoticonos de 7TV, BetterTTV y FrankerFaceZ, tamaños del chat, mensajes eliminados y puntos extra.",
@@ -196,9 +202,5 @@
  "settings.whitelist.many": "%lu canales",
  "settings.whitelist.none": "Ninguno",
  "settings.whitelist.one": "1 canal",
- "settings.whitelist.title": "Omitir el proxy en canales",
- "reply.title": "Respondiendo a @%@",
- "reply.titlenoname": "Respondiendo a",
- "reply.unknown": "Esta respuesta ya estaba en el chat cuando lo abriste, así que el mensaje al que responde no está disponible.",
- "reply.ok": "OK"
+ "settings.whitelist.title": "Omitir el proxy en canales"
 }

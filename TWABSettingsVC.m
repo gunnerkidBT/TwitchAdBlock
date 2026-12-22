@@ -520,7 +520,7 @@ static NSString *twab_launchText(const char *english) {
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @9, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
-                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @8] : @[@4, @2, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @15, @8] : @[@4, @2, @15, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
@@ -775,6 +775,13 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                          action:@selector(keepDeletedSwitchChanged:)
                                      identifier:@"KeepDeletedSwitch"];
             if (indexPath.row == 14) return [self deletedStyleCell];
+            if (indexPath.row == 15)
+                return [self switchCellWithTitle:LOC(@"settings.mentions.title", @"Highlight Replies and Mentions")
+                                        subtitle:LOC(@"settings.mentions.desc",
+                                                     @"Show messages that reply to you or @mention you with a green highlight.")
+                                             on:[tweakDefaults boolForKey:TWABKeyHighlightMentions]
+                                         action:@selector(highlightMentionsSwitchChanged:)
+                                     identifier:@"HighlightMentionsSwitch"];
             if (indexPath.row == 3) return [self emoteSizeCell];
             if (indexPath.row == 4) return [self textSizeCell];
             if (indexPath.row == 5)
@@ -1923,9 +1930,9 @@ static BOOL twab_hasDeferredMenus(void) {
 // Rows 8 and 9 are Remove Chat Delay and 7TV Name Paints; Reload Emotes stays at row 7.
 // Rows 10-12: the viewer card's three timeout lengths (issue #38); 13: the
 // one-tap Timeout button (Mod View). 14: Deleted Message Style, shown while
-// Keep Deleted Messages is on.
+// Keep Deleted Messages is on. 15: Highlight Replies and Mentions.
 - (NSInteger)chatRowCount {
-    return 15;
+    return 16;
 }
 
 extern NSArray<NSNumber *> *twab_timeoutChoices(void);
@@ -2128,6 +2135,11 @@ static NSString *twab_storageTitle(NSInteger mb) {
     } else if (!sw.on && style) {
         [self.tableView deleteRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
     }
+}
+
+- (void)highlightMentionsSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyHighlightMentions];
+    twab_delRedraw();
 }
 
 - (void)removeChatDelaySwitchChanged:(UISwitch *)sw {
@@ -2468,7 +2480,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

@@ -22,6 +22,7 @@ NSString *const TWABKeyTimeoutChoices           = @"TWTimeoutChoices";
 NSString *const TWABKeyEmoteStorageMB            = @"TWEmoteStorageMB";
 NSString *const TWABKeyKeepDeletedMessages       = @"TWKeepDeletedMessages";
 NSString *const TWABKeyDeletedStyle             = @"TWDeletedStyle";
+NSString *const TWABKeyHighlightMentions        = @"TWHighlightMentions";
 NSString *const TWABKeyRemoveChatDelay           = @"TWRemoveChatDelay";
 NSString *const TWABKeyHideRecapsBar             = @"TWHideRecapsBar";
 NSString *const TWABKeyHideCreateTab             = @"TWHideCreateTab";

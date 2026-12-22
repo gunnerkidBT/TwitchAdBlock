@@ -7,6 +7,10 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**Highlight Replies and Mentions** (Chat settings, off by default). Messages
+that reply to you or @mention you get a green highlight, so you can spot them in
+a busy chat.
+
 **See what a reply answers in landscape and iPad chat.** There, Twitch marks a
 reply with only the name it answers. Tap that name to see the message.
 

@@ -1,4 +1,8 @@
 {
+ "reply.ok": "確定",
+ "reply.title": "回覆 @%@",
+ "reply.titlenoname": "回覆",
+ "reply.unknown": "這則回覆在你開啟聊天室前就已存在，因此無法顯示它所回覆的訊息。",
  "settings.7tvcosmetics.desc": "在聊天室顯示 7TV 使用者為自己名稱挑選的顏色、圖樣和徽章。需要向 7TV 查詢正在聊天的使用者，因此會多用一點數據流量。必須先開啟「第三方表情符號」。",
  "settings.7tvcosmetics.title": "7TV 名稱彩繪",
  "settings.adblock.desc": "阻擋影片廣告、橫幅廣告和動態消息中的廣告。",
@@ -80,6 +84,8 @@
  "settings.launch.opt.livechannels": "Live 頻道",
  "settings.launch.opt.profile": "個人檔案",
  "settings.launch.title": "啟動畫面",
+ "settings.mentions.desc": "以綠色醒目標示回覆你或 @提及你的訊息。",
+ "settings.mentions.title": "醒目標示回覆與提及",
  "settings.ok": "確定",
  "settings.page.adblock.desc": "阻擋廣告和追蹤，並透過代理伺服器播放實況。",
  "settings.page.chat.desc": "7TV、BetterTTV 和 FrankerFaceZ 表情符號、聊天室大小、已刪除的訊息和額外點數。",
@@ -196,9 +202,5 @@
  "settings.whitelist.many": "%lu 個頻道",
  "settings.whitelist.none": "無",
  "settings.whitelist.one": "1 個頻道",
- "settings.whitelist.title": "不使用代理伺服器的頻道",
- "reply.title": "回覆 @%@",
- "reply.titlenoname": "回覆",
- "reply.unknown": "這則回覆在你開啟聊天室前就已存在，因此無法顯示它所回覆的訊息。",
- "reply.ok": "確定"
+ "settings.whitelist.title": "不使用代理伺服器的頻道"
 }

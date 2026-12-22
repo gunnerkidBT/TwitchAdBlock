@@ -52,6 +52,9 @@ extern NSString *const TWABKeyKeepDeletedMessages;
 // NSInteger - how a kept message looks: 0 red highlight (default), 1 faded and
 // crossed out.
 extern NSString *const TWABKeyDeletedStyle;
+// BOOL - green highlight on chat messages that reply to you or @mention you.
+// Default NO.
+extern NSString *const TWABKeyHighlightMentions;
 extern NSString *const TWABKeyRemoveChatDelay;
 // BOOL - when YES, the Live page's "From channels you follow" bar of clips /
 // recaps (GraphQL op AnnouncementsRecapsBar) is emptied so it isn't shown.

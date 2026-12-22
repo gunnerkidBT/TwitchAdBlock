@@ -2338,7 +2338,8 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
         twab_freezeNote([NSString stringWithFormat:@"chat says a message was deleted (Keep Deleted Messages %@, %s)", keepDeleted ? @"on" : @"off", path]);
     }
 #endif
-    if ((!emotes && !keepDeleted) || !s.length) return nil;
+    BOOL highlight = [tweakDefaults boolForKey:TWABKeyHighlightMentions];
+    if ((!emotes && !keepDeleted && !highlight) || !s.length) return nil;
     // Fast bail for non-IRC frames. Twitch IRC lines always start with
     // `@` (tagged), `:` (prefixed), or a command word — for the chat
     // socket that's PING/PONG. Anything else is a different protocol
@@ -2373,6 +2374,15 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
             twab_deletedMyRole([[line substringFromIndex:NSMaxRange(cmd)] componentsSeparatedByString:@" "].firstObject,
                                [twab_extractTag(tags, @"mod") isEqualToString:@"1"], [badges containsString:@"broadcaster/"]);
         }
+        // Your login: the server's welcome, or your name in GLOBALUSERSTATE.
+        if (!message && highlight) {
+            extern void twab_mentionMyLogin(NSString *login);
+            NSRange welcome = [line rangeOfString:@" 001 "];
+            if ([line hasPrefix:@":tmi.twitch.tv 001 "] && welcome.location != NSNotFound)
+                twab_mentionMyLogin([[line substringFromIndex:NSMaxRange(welcome)] componentsSeparatedByString:@" "].firstObject);
+            else if ([line hasPrefix:@"@"] && [line rangeOfString:@" GLOBALUSERSTATE"].location != NSNotFound)
+                twab_mentionMyLogin(twab_extractTag([line substringToIndex:[line rangeOfString:@" "].location], @"display-name"));
+        }
         // All room modes at once: a chat was joined (a change sends only that one).
         if (!message && [line hasPrefix:@"@"] && [line rangeOfString:@" ROOMSTATE #"].location != NSNotFound &&
             [line rangeOfString:@"slow="].location != NSNotFound && [line rangeOfString:@"subs-only="].location != NSNotFound) {
@@ -2396,7 +2406,12 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
         // (landscape and iPad chat) can show the message it answers.
         BOOL reply = message && [line hasPrefix:@"@"] &&
                      [line rangeOfString:@"reply-parent-msg-body="].location != NSNotFound;
-        if ((keepDeleted || reply) && message && [line hasPrefix:@"@"]) {
+        // For you (Highlight Replies and Mentions): numbered so its line can be found.
+        extern BOOL twab_mentionForMe(NSString *line, NSString *parent);
+        extern void twab_mentionNote(NSString *line, NSString *msgId, NSString *parent);
+        NSString *parent = reply && highlight ? twab_extractTag([line substringToIndex:[line rangeOfString:@" "].location], @"reply-parent-user-login") : nil;
+        BOOL forMe = highlight && message && [line hasPrefix:@"@"] && twab_mentionForMe(line, parent);
+        if ((keepDeleted || reply || forMe) && message && [line hasPrefix:@"@"]) {
             // An invisible number, so the line can be found if it's deleted.
             extern NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room, BOOL bits);
             extern void twab_replyRemember(NSString *msgId, NSString *parentName, NSString *parentBody);
@@ -2404,6 +2419,7 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
             NSString *msgId = twab_extractTag(tags, @"id");
             mod = twab_deletedNumberLine(mod ?: line, msgId, twab_extractTag(tags, @"room-id"),
                                          twab_extractTag(tags, @"bits").length > 0);
+            if (forMe) twab_mentionNote(line, msgId, parent);
             if (reply)
                 twab_replyRemember(msgId, twab_extractTag(tags, @"reply-parent-display-name") ?: twab_extractTag(tags, @"reply-parent-user-login"),
                                    twab_extractTag(tags, @"reply-parent-msg-body"));

@@ -8,6 +8,8 @@
 // view reused for another message while scrolling starts clean.
 // Your own messages are drawn from what you typed and carry no number: those
 // are matched by name and text.
+// Highlight Replies and Mentions uses the same numbers: replies to you and
+// @mentions of you get a green highlight instead.
 #import "TWABPerf.h"
 #import "TWABCompat.h"
 #import <UIKit/UIKit.h>
@@ -36,6 +38,8 @@ static NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *twab_delInfo;  //
 static NSMutableIndexSet *twab_delMarked;                                // numbers of deleted messages
 static NSMutableArray<NSArray<NSString *> *> *twab_delByText;           // [login, text], for lines without a number
 static NSUInteger twab_delNext = 1;
+static NSMutableIndexSet *twab_delMine;                                  // numbers of replies to you and @mentions of you
+static NSString *twab_myLogin;                                           // your chat login, from the chat server's welcome
 
 // Moderators on Twitch's "Detailed" setting see deleted messages crossed out by
 // Twitch, with who did it. There our red goes behind Twitch's look and the grey
@@ -93,6 +97,7 @@ static NSString *twab_delNumberFor(NSString *msgId, NSString *login, NSString *r
             twab_delInfo = [NSMutableDictionary dictionary];
             twab_delMarked = [NSMutableIndexSet indexSet];
             twab_delByText = [NSMutableArray array];
+            twab_delMine = [NSMutableIndexSet indexSet];
         }
         // The same message can arrive on two connections: one number.
         NSNumber *n = twab_delNumbers[msgId];
@@ -106,6 +111,7 @@ static NSString *twab_delNumberFor(NSString *msgId, NSString *login, NSString *r
                 if (oldId) [twab_delNumbers removeObjectForKey:oldId];
                 [twab_delInfo removeObjectForKey:old];
                 [twab_delMarked removeIndex:old.unsignedIntegerValue];
+                [twab_delMine removeIndex:old.unsignedIntegerValue];
             }
         }
         return twab_delMarker(n.unsignedIntegerValue);
@@ -121,25 +127,34 @@ static NSString *twab_delJoin(NSString *text, NSString *marker, BOOL bits) {
     return [NSString stringWithFormat:@"%@%@%@", text, space ? @" " : @"", marker];
 }
 
+// "@tags :login!login@login.tmi.twitch.tv PRIVMSG #channel :text": where the
+// text starts (NSNotFound if it isn't a message) and who sent it.
+static NSUInteger twab_delSplit(NSString *line, NSString **login) {
+    NSRange cmd = [line rangeOfString:@" PRIVMSG #"];
+    if (cmd.location == NSNotFound) return NSNotFound;
+    NSRange text = [line rangeOfString:@" :" options:0 range:NSMakeRange(cmd.location, line.length - cmd.location)];
+    if (text.location == NSNotFound || NSMaxRange(text) >= line.length) return NSNotFound;
+    NSString *head = [line substringToIndex:cmd.location];
+    NSRange from = [head rangeOfString:@" :" options:NSBackwardsSearch];
+    *login = from.location == NSNotFound ? nil
+        : [[head substringFromIndex:NSMaxRange(from)] componentsSeparatedByString:@"!"].firstObject;
+    return NSMaxRange(text);
+}
+
 // A chat line from the connection, with its number added. `line` unchanged if
 // it isn't a message.
 NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room, BOOL bits) {
     TWAB_PERF("deletedNumberLine");
-    NSRange cmd = [line rangeOfString:@" PRIVMSG #"];
-    if (cmd.location == NSNotFound || !msgId.length) return line;
-    NSRange text = [line rangeOfString:@" :" options:0 range:NSMakeRange(cmd.location, line.length - cmd.location)];
-    if (text.location == NSNotFound || NSMaxRange(text) >= line.length) return line;
-    // "@tags :login!login@login.tmi.twitch.tv PRIVMSG #channel :text"
-    NSString *head = [line substringToIndex:cmd.location];
-    NSRange from = [head rangeOfString:@" :" options:NSBackwardsSearch];
-    NSString *login = from.location == NSNotFound ? nil
-        : [[head substringFromIndex:NSMaxRange(from)] componentsSeparatedByString:@"!"].firstObject;
-    NSString *body = [line substringFromIndex:NSMaxRange(text)], *tail = @"";
+    if (!msgId.length) return line;
+    NSString *login = nil;
+    NSUInteger start = twab_delSplit(line, &login);
+    if (start == NSNotFound) return line;
+    NSString *body = [line substringFromIndex:start], *tail = @"";
     if ([body hasSuffix:@"\x01"]) {  // a /me message ends with this
         tail = @"\x01";
         body = [body substringToIndex:body.length - 1];
     }
-    return [NSString stringWithFormat:@"%@%@%@", [line substringToIndex:NSMaxRange(text)],
+    return [NSString stringWithFormat:@"%@%@%@", [line substringToIndex:start],
             twab_delJoin(body, twab_delNumberFor(msgId, login, room), bits), tail];
 }
 
@@ -151,9 +166,81 @@ NSString *twab_deletedMessageIdIn(NSString *drawn) {
     @synchronized (twab_delLock()) { return twab_delInfo[@(n)][0]; }
 }
 
+// ─── Highlight Replies and Mentions ─────────────────────────────────────────
+// Messages for you get a number like any other (above) and go on a list; their
+// lines get a green highlight when drawn.
+
+// From the chat server's welcome (001), or GLOBALUSERSTATE's name.
+void twab_mentionMyLogin(NSString *login) {
+    login = login.lowercaseString;
+    if (!login.length || [login hasPrefix:@"justinfan"]) return;  // logged out
+    // A display name in another script isn't the login.
+    NSCharacterSet *ok = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789_"];
+    if ([login rangeOfCharacterFromSet:ok.invertedSet].location != NSNotFound) return;
+    @synchronized (twab_delLock()) {
+        if ([login isEqualToString:twab_myLogin]) return;
+        twab_myLogin = [login copy];
+    }
+    os_log(OS_LOG_DEFAULT, "[TWAB-Mention] your chat name is known");
+}
+
+// "@name" with no letter, digit or _ after it.
+static BOOL twab_mentionNamesMe(NSString *text, NSString *me) {
+    NSString *at = [@"@" stringByAppendingString:me];
+    NSRange r = NSMakeRange(0, text.length);
+    while (r.length) {
+        NSRange f = [text rangeOfString:at options:NSCaseInsensitiveSearch range:r];
+        if (f.location == NSNotFound) return NO;
+        NSUInteger e = NSMaxRange(f);
+        if (e >= text.length) return YES;
+        unichar c = [text characterAtIndex:e];
+        if (!(c < 128 && (isalnum(c) || c == '_'))) return YES;
+        r = NSMakeRange(e, text.length - e);
+    }
+    return NO;
+}
+
+// "reply", "mention" or nil. parent: the login whose message it answers.
+static const char *twab_mentionKind(NSString *sender, NSString *parent, NSString *text) {
+    if (![tweakDefaults boolForKey:TWABKeyHighlightMentions]) return NULL;
+    NSString *me;
+    @synchronized (twab_delLock()) { me = twab_myLogin; }
+    if (!me.length || [sender.lowercaseString isEqualToString:me]) return NULL;
+    if ([parent.lowercaseString isEqualToString:me]) return "reply";
+    return text.length && twab_mentionNamesMe(text, me) ? "mention" : NULL;
+}
+
+static void twab_mentionMark(NSString *msgId, const char *kind) {
+    @synchronized (twab_delLock()) {
+        NSNumber *n = msgId ? twab_delNumbers[msgId] : nil;
+        if (n) [twab_delMine addIndex:n.unsignedIntegerValue];
+    }
+    static int logs;
+    if (logs < 10) { logs++; os_log(OS_LOG_DEFAULT, "[TWAB-Mention] a %{public}s to you arrived", kind); }
+}
+
+// A chat line from the connection: is it for you? `parent`: its
+// reply-parent-user-login tag.
+BOOL twab_mentionForMe(NSString *line, NSString *parent) {
+    TWAB_PERF("mentionForMe");
+    if (![tweakDefaults boolForKey:TWABKeyHighlightMentions]) return NO;
+    NSString *login = nil;
+    NSUInteger start = twab_delSplit(line, &login);
+    return start != NSNotFound && twab_mentionKind(login, parent, [line substringFromIndex:start]);
+}
+
+// Once it has its number (twab_deletedNumberLine).
+void twab_mentionNote(NSString *line, NSString *msgId, NSString *parent) {
+    NSString *login = nil;
+    NSUInteger start = twab_delSplit(line, &login);
+    const char *kind = start == NSNotFound ? NULL : twab_mentionKind(login, parent, [line substringFromIndex:start]);
+    if (kind) twab_mentionMark(msgId, kind);
+}
+
 // The messages already in chat when it opens (ChatHistory, GraphQL).
 BOOL twab_deletedNumberHistory(id data) {
-    if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return NO;
+    BOOL keep = [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages];
+    if (!keep && ![tweakDefaults boolForKey:TWABKeyHighlightMentions]) return NO;
     NSDictionary *channel = [data isKindOfClass:NSDictionary.class] ? data[@"channel"] : nil;
     if (![channel isKindOfClass:NSDictionary.class]) return NO;
     NSString *room = [channel[@"id"] isKindOfClass:NSString.class] ? channel[@"id"] : nil;
@@ -166,7 +253,10 @@ BOOL twab_deletedNumberHistory(id data) {
         NSMutableArray *frags = [content[@"fragments"] isKindOfClass:NSMutableArray.class] ? content[@"fragments"] : nil;
         if (!frags.count) continue;
         NSString *login = [sender[@"login"] isKindOfClass:NSString.class] ? sender[@"login"] : nil;
+        const char *kind = twab_mentionKind(login, nil, [content[@"text"] isKindOfClass:NSString.class] ? content[@"text"] : nil);
+        if (!keep && !kind) continue;
         NSString *marker = twab_delNumberFor(m[@"id"], login, room);
+        if (kind) twab_mentionMark(m[@"id"], kind);
         NSMutableDictionary *last = [frags.lastObject isKindOfClass:NSMutableDictionary.class] ? frags.lastObject : nil;
         BOOL plain = last && (!last[@"content"] || last[@"content"] == (id)NSNull.null) && [last[@"text"] isKindOfClass:NSString.class];
         if (plain) last[@"text"] = twab_delJoin(last[@"text"], marker, NO);
@@ -374,9 +464,19 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
 // ─── Drawing (main thread) ──────────────────────────────────────────────────
 
 static char twab_delLayerKey, twab_delFadedKey;
-static BOOL twab_delDrawing, twab_delHit;
+static BOOL twab_delDrawing, twab_delHit, twab_delMineHit;
 
-void twab_deletedDrawStart(void) { twab_delDrawing = YES; twab_delHit = NO; }
+void twab_deletedDrawStart(void) { twab_delDrawing = YES; twab_delHit = NO; twab_delMineHit = NO; }
+
+static BOOL twab_delIsMine(NSTextStorage *ts) {
+    if (![tweakDefaults boolForKey:TWABKeyHighlightMentions]) return NO;
+    NSString *s = ts.string;
+    if ([s rangeOfString:[NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068]].location == NSNotFound) return NO;
+    BOOL more;
+    NSUInteger n = twab_delNumberIn(s, &more);
+    if (!n) return NO;
+    @synchronized (twab_delLock()) { return [twab_delMine containsIndex:n]; }
+}
 
 static BOOL twab_delFadeStyle(void) { return [tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1; }
 
@@ -423,6 +523,7 @@ void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
     TWAB_PERF("deletedDrawText");
     if (!twab_delDrawing || !NSThread.isMainThread) return;
     if (!twab_delHit) twab_delHit = twab_delIsDeleted(lm.textStorage);
+    if (!twab_delHit && !twab_delMineHit) twab_delMineHit = twab_delIsMine(lm.textStorage);
     if (twab_delHit && !twab_delByTwitch && twab_delFadeStyle()) twab_delStrike(lm, glyphs, origin);
 }
 
@@ -471,30 +572,41 @@ void twab_deletedDrawEnd(UIView *textView) {
     UIView *para = textView.superview;
     if (!para) return;
     // Crossed Out on a line Twitch crossed out already: nothing to add.
-    if (!twab_delHit || (twab_delByTwitch && twab_delFadeStyle())) { twab_deletedClear(para); return; }
+    if (twab_delHit && twab_delByTwitch && twab_delFadeStyle()) { twab_deletedClear(para); return; }
+    // Deleted wins over a reply or mention.
+    BOOL deleted = twab_delHit;
+    if (!deleted && !twab_delMineHit) { twab_deletedClear(para); return; }
     static int logs;
-    if (logs < 10 && !objc_getAssociatedObject(para, &twab_delLayerKey) && !objc_getAssociatedObject(para, &twab_delFadedKey)) {
+    if (deleted && logs < 10 && !objc_getAssociatedObject(para, &twab_delLayerKey) && !objc_getAssociatedObject(para, &twab_delFadedKey)) {
         logs++;
         os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] %{public}s a deleted message (found by %{public}s)%{public}s",
                twab_delFadeStyle() ? "faded" : "highlighted", twab_delByName ? "name and text" : "number",
                twab_delByTwitch ? ", crossed out by Twitch" : "");
     }
-    if (twab_delFadeStyle()) {
+    if (deleted && twab_delFadeStyle()) {
         twab_delRemoveRed(para);
         twab_delSetFaded(para, YES);
         return;
     }
     twab_delSetFaded(para, NO);
     CALayer *layer = objc_getAssociatedObject(para, &twab_delLayerKey);
+    static int mineLogs;
+    if (!deleted && mineLogs < 10 && !layer) {
+        mineLogs++;
+        os_log(OS_LOG_DEFAULT, "[TWAB-Mention] highlighted a message for you");
+    }
     if (!layer) {
-        UIColor *red = [UIColor colorWithRed:0.92 green:0.02 blue:0 alpha:1];
         layer = [CALayer layer];
-        layer.backgroundColor = [red colorWithAlphaComponent:0.18].CGColor;
         layer.zPosition = -1;  // behind the text and the emotes
-        CALayer *bar = [CALayer layer];
-        bar.backgroundColor = red.CGColor;
-        [layer addSublayer:bar];
+        [layer addSublayer:[CALayer layer]];  // the bar on the left
         objc_setAssociatedObject(para, &twab_delLayerKey, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    UIColor *color = deleted ? [UIColor colorWithRed:0.92 green:0.02 blue:0 alpha:1]
+                             : [UIColor colorWithRed:0 green:0.78 blue:0.33 alpha:1];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.backgroundColor = [color colorWithAlphaComponent:deleted ? 0.18 : 0.25].CGColor;
+    layer.sublayers.firstObject.backgroundColor = color.CGColor;
+    [CATransaction commit];
     twab_delPlace(para, layer);
 }
