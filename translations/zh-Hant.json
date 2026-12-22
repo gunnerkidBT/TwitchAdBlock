@@ -196,5 +196,9 @@
  "settings.whitelist.many": "%lu 個頻道",
  "settings.whitelist.none": "無",
  "settings.whitelist.one": "1 個頻道",
- "settings.whitelist.title": "不使用代理伺服器的頻道"
+ "settings.whitelist.title": "不使用代理伺服器的頻道",
+ "reply.title": "回覆 @%@",
+ "reply.titlenoname": "回覆",
+ "reply.unknown": "這則回覆在你開啟聊天室前就已存在，因此無法顯示它所回覆的訊息。",
+ "reply.ok": "確定"
 }

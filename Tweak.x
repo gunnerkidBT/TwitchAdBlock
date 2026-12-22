@@ -3411,6 +3411,10 @@ static void twab_rehideTrayButton(UIView *view) {
       if ([sub isKindOfClass:imgCls]) twab_scaleEmoteIfNeeded(sub);
   }
   NSString *testID = view.accessibilityIdentifier;
+  if ([testID isEqualToString:@"chat-reply-inline-pill-capsule"]) {
+    extern void twab_replyPillLaidOut(UIView *pill);
+    twab_replyPillLaidOut(view);
+  }
   // Layout can reset `hidden` from React Native's own display value. A chat
   // button that has grown into more than a button (or now holds the text
   // field) is shown again instead.

@@ -7,6 +7,9 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**See what a reply answers in landscape and iPad chat.** There, Twitch marks a
+reply with only the name it answers. Tap that name to see the message.
+
 **Smoother streams with 7TV Paints on.** When new paints arrived, chat redrew
 every line several times in a few seconds, which could make the stream stutter.
 Now it redraws at most once every 3 seconds.

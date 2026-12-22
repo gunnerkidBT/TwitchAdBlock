@@ -196,5 +196,9 @@
  "settings.whitelist.many": "%lu canales",
  "settings.whitelist.none": "Ninguno",
  "settings.whitelist.one": "1 canal",
- "settings.whitelist.title": "Omitir el proxy en canales"
+ "settings.whitelist.title": "Omitir el proxy en canales",
+ "reply.title": "Respondiendo a @%@",
+ "reply.titlenoname": "Respondiendo a",
+ "reply.unknown": "Esta respuesta ya estaba en el chat cuando lo abriste, así que el mensaje al que responde no está disponible.",
+ "reply.ok": "OK"
 }

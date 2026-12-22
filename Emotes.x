@@ -2392,12 +2392,21 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
             else twab_observeIRCLine(line);  // ROOMSTATE preload
             if (mod) twab_featureWorked(@"emotes-in-chat");
         }
-        if (keepDeleted && message && [line hasPrefix:@"@"]) {
+        // A reply: its line gets the number too, so tapping the reply's name tag
+        // (landscape and iPad chat) can show the message it answers.
+        BOOL reply = message && [line hasPrefix:@"@"] &&
+                     [line rangeOfString:@"reply-parent-msg-body="].location != NSNotFound;
+        if ((keepDeleted || reply) && message && [line hasPrefix:@"@"]) {
             // An invisible number, so the line can be found if it's deleted.
             extern NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room, BOOL bits);
+            extern void twab_replyRemember(NSString *msgId, NSString *parentName, NSString *parentBody);
             NSString *tags = [line substringToIndex:[line rangeOfString:@" "].location];
-            mod = twab_deletedNumberLine(mod ?: line, twab_extractTag(tags, @"id"), twab_extractTag(tags, @"room-id"),
+            NSString *msgId = twab_extractTag(tags, @"id");
+            mod = twab_deletedNumberLine(mod ?: line, msgId, twab_extractTag(tags, @"room-id"),
                                          twab_extractTag(tags, @"bits").length > 0);
+            if (reply)
+                twab_replyRemember(msgId, twab_extractTag(tags, @"reply-parent-display-name") ?: twab_extractTag(tags, @"reply-parent-user-login"),
+                                   twab_extractTag(tags, @"reply-parent-msg-body"));
         }
         if (mod) { [out addObject:mod]; changed = YES; }
         else     { [out addObject:line]; }

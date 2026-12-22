@@ -143,6 +143,14 @@ NSString *twab_deletedNumberLine(NSString *line, NSString *msgId, NSString *room
             twab_delJoin(body, twab_delNumberFor(msgId, login, room), bits), tail];
 }
 
+// The message id behind a drawn line's number, or nil (replies, TWABReplies.m).
+NSString *twab_deletedMessageIdIn(NSString *drawn) {
+    BOOL more;
+    NSUInteger n = drawn.length ? twab_delNumberIn(drawn, &more) : 0;
+    if (!n) return nil;
+    @synchronized (twab_delLock()) { return twab_delInfo[@(n)][0]; }
+}
+
 // The messages already in chat when it opens (ChatHistory, GraphQL).
 BOOL twab_deletedNumberHistory(id data) {
     if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return NO;
