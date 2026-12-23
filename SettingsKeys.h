@@ -50,7 +50,7 @@ extern NSString *const TWABKeyEmoteStorageMB;
 // system line saying what happened instead. Default NO.
 extern NSString *const TWABKeyKeepDeletedMessages;
 // NSInteger - how a kept message looks: 0 red highlight (default), 1 faded and
-// crossed out.
+// crossed out, 2 red and crossed out.
 extern NSString *const TWABKeyDeletedStyle;
 // BOOL - green highlight on chat messages that reply to you or @mention you.
 // Default NO.

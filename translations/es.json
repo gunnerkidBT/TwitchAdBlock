@@ -14,6 +14,7 @@
  "settings.custom_proxy.desc": "Usa tus propios servidores proxy en lugar de los predeterminados.",
  "settings.custom_proxy.title": "Proxy personalizado",
  "settings.declutter.stream.footer": "Se aplican en la barra del canal, o en el panel de información (toca el vídeo) cuando la barra del canal está oculta.",
+ "settings.deletedstyle.both": "Rojo y tachado",
  "settings.deletedstyle.desc": "Cómo destacan en el chat los mensajes eliminados.",
  "settings.deletedstyle.faded": "Tachado",
  "settings.deletedstyle.red": "Resaltado en rojo",

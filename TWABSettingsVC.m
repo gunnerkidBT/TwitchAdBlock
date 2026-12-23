@@ -1132,7 +1132,7 @@ static void twab_setMenuSubtitle(id action, NSString *subtitle) {
         ![UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
         if (indexPath.row == 3) { [self stepScaleForKey:TWABKeyChatEmoteScale]; return; }
         if (indexPath.row == 4) { [self stepScaleForKey:TWABKeyChatTextScale]; return; }
-        if (indexPath.row == 14) { [self setDeletedStyle:[tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1 ? 0 : 1]; return; }
+        if (indexPath.row == 14) { [self setDeletedStyle:([tweakDefaults integerForKey:TWABKeyDeletedStyle] + 1) % 3]; return; }
     }
     if (indexPath.section == 2 && indexPath.row == 7) {
         [self reloadEmotesTapped:[tableView cellForRowAtIndexPath:shownPath]];
@@ -2353,6 +2353,7 @@ static NSString *twab_storageTitle(NSInteger mb) {
 }
 
 static NSString *twab_deletedStyleTitle(NSInteger style) {
+    if (style == 2) return LOC(@"settings.deletedstyle.both", @"Red and Crossed Out");
     return style == 1 ? LOC(@"settings.deletedstyle.faded", @"Crossed Out")
                       : LOC(@"settings.deletedstyle.red", @"Red Highlight");
 }
@@ -2374,16 +2375,17 @@ static NSString *twab_deletedStyleTitle(NSInteger style) {
                    title:LOC(@"settings.deletedstyle.title", @"Deleted Message Style")
                 subtitle:LOC(@"settings.deletedstyle.desc", @"How deleted messages stand out in chat.")
                    color:nil titleColor:nil];
-    NSInteger current = [tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1 ? 1 : 0;
+    NSInteger current = [tweakDefaults integerForKey:TWABKeyDeletedStyle];
+    if (current < 0 || current > 2) current = 0;
     id menu = nil;
     if ([UIButton instancesRespondToSelector:@selector(setShowsMenuAsPrimaryAction:)]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
         NSMutableArray *items = [NSMutableArray array];
         __weak typeof(self) weakSelf = self;
-        for (NSInteger i = 0; i < 2; i++) {
+        for (NSInteger i = 0; i < 3; i++) {
             UIAction *a = [UIAction actionWithTitle:twab_deletedStyleTitle(i)
-                                              image:[UIImage systemImageNamed:i ? @"strikethrough" : @"highlighter"]
+                                              image:[UIImage systemImageNamed:@[@"highlighter", @"strikethrough", @"pencil.and.scribble"][i]]
                                          identifier:nil
                                             handler:^(__kindof UIAction *_) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf setDeletedStyle:i]; });

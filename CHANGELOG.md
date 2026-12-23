@@ -7,6 +7,10 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**New deleted message style: Red and Crossed Out.** Deleted Message Style has
+a third choice that shows the red highlight and a line through the text, so
+deleted messages stand out from other highlights.
+
 **The sponsor logo stays hidden after returning to the app.** Unlocking the
 phone during background play could bring back a sponsor's logo above chat.
 

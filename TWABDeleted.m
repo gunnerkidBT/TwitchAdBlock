@@ -478,7 +478,9 @@ static BOOL twab_delIsMine(NSTextStorage *ts) {
     @synchronized (twab_delLock()) { return [twab_delMine containsIndex:n]; }
 }
 
+// Deleted Message Style: 0 red, 1 faded and crossed out, 2 red and crossed out.
 static BOOL twab_delFadeStyle(void) { return [tweakDefaults integerForKey:TWABKeyDeletedStyle] == 1; }
+static BOOL twab_delStrikeStyle(void) { NSInteger st = [tweakDefaults integerForKey:TWABKeyDeletedStyle]; return st == 1 || st == 2; }
 
 // A line through the message's own text, not the name or the emotes (those are
 // separate views over the text; they fade with it).
@@ -524,7 +526,7 @@ void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
     if (!twab_delDrawing || !NSThread.isMainThread) return;
     if (!twab_delHit) twab_delHit = twab_delIsDeleted(lm.textStorage);
     if (!twab_delHit && !twab_delMineHit) twab_delMineHit = twab_delIsMine(lm.textStorage);
-    if (twab_delHit && !twab_delByTwitch && twab_delFadeStyle()) twab_delStrike(lm, glyphs, origin);
+    if (twab_delHit && !twab_delByTwitch && twab_delStrikeStyle()) twab_delStrike(lm, glyphs, origin);
 }
 
 // The highlight spans the whole row, as wide as the chat. It's put in the
@@ -580,7 +582,7 @@ void twab_deletedDrawEnd(UIView *textView) {
     if (deleted && logs < 10 && !objc_getAssociatedObject(para, &twab_delLayerKey) && !objc_getAssociatedObject(para, &twab_delFadedKey)) {
         logs++;
         os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] %{public}s a deleted message (found by %{public}s)%{public}s",
-               twab_delFadeStyle() ? "faded" : "highlighted", twab_delByName ? "name and text" : "number",
+               twab_delFadeStyle() ? "faded" : twab_delStrikeStyle() ? "highlighted and crossed out" : "highlighted", twab_delByName ? "name and text" : "number",
                twab_delByTwitch ? ", crossed out by Twitch" : "");
     }
     if (deleted && twab_delFadeStyle()) {
