@@ -5,6 +5,13 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## Next version
+
+**Landscape and iPad chat show what a reply answers, like portrait.** Replies
+now have the "Replying to @name: message" line above them, with emotes, in
+place of the small name tag. (IPA only; on jailbroken phones, tap the name tag
+to see the message.)
+
 ## v0.1.39 — December 22, 2026
 
 **Highlight Replies and Mentions** (Chat settings, off by default). Messages

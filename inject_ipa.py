@@ -16,6 +16,9 @@ Options:
                    repacking. Each extension is a separate bundle ID that
                    consumes an App ID slot when sideloading; removing them lets
                    free Apple ID accounts (10 App IDs / 7 days) install the app.
+    --no-js-patch  Leave main.jsbundle as it is. By default the changes in
+                   jspatches/<Twitch version>.json are made to it (each one
+                   only if the bytes there are the expected ones).
     --mod-version  Stamp the mod version into the app's build number
                    (CFBundleVersion) so every mod release has a unique,
                    increasing build. AltStore uses it (the source's
@@ -304,6 +307,42 @@ def stamp_build_version(plist_path: str, mod_version: str) -> None:
     print(f"  CFBundleVersion {orig} -> {stamped} (mod {mod_version})")
 
 
+def patch_jsbundle(app_dir: str) -> None:
+    """Changes to Twitch's JavaScript (Hermes bytecode), from
+    jspatches/<version>.json (made by tools/find_js_patches.py)."""
+    import hashlib, json
+    bundle = os.path.join(app_dir, "main.jsbundle")
+    with open(os.path.join(app_dir, "Info.plist"), "rb") as f:
+        version = plistlib.load(f).get("CFBundleShortVersionString", "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = next((p for p in (os.path.join(here, "jspatches", f"{version}.json"),
+                             os.path.join(here, "TwitchAdBlock", "jspatches", f"{version}.json"))
+                 if os.path.exists(p)), None)
+    if not spec or not os.path.exists(bundle):
+        print(f"  No JavaScript changes for Twitch {version}")
+        return
+    with open(spec) as f:
+        spec = json.load(f)
+    with open(bundle, "rb") as f:
+        data = bytearray(f.read())
+    if len(data) != spec["size"]:
+        print(f"  WARNING: main.jsbundle is {len(data)} bytes, not {spec['size']}: JavaScript changes skipped")
+        return
+    # The last 20 bytes are a SHA-1 of the rest; kept right if it was.
+    footer_ok = hashlib.sha1(data[:-20]).digest() == bytes(data[-20:])
+    for p in spec["patches"]:
+        at, old, new = p["offset"], bytes.fromhex(p["old"]), bytes.fromhex(p["new"])
+        if data[at:at + len(old)] == old:
+            data[at:at + len(new)] = new
+            print(f"  JavaScript: {p['name']}")
+        else:
+            print(f"  WARNING: JavaScript {p['name']}: bytes differ, skipped")
+    if footer_ok:
+        data[-20:] = hashlib.sha1(data[:-20]).digest()
+    with open(bundle, "wb") as f:
+        f.write(data)
+
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__)
@@ -311,7 +350,8 @@ def main():
 
     args        = sys.argv[1:]
     no_plugins  = "--no-plugins" in args
-    args        = [a for a in args if a != "--no-plugins"]
+    no_js_patch = "--no-js-patch" in args
+    args        = [a for a in args if a not in ("--no-plugins", "--no-js-patch")]
     mod_version = None
     appex_src   = None
     if "--appex" in args:
@@ -439,6 +479,9 @@ def main():
 
         with open(binary_path, "wb") as f:
             f.write(patched)
+
+        if not no_js_patch:
+            patch_jsbundle(os.path.join(tmpdir, f"Payload/{app_name}"))
 
         print(f"[5/6] Patching Info.plist (ATS bypass for plain-HTTP proxy)...")
         info_plist = os.path.join(tmpdir, f"Payload/{app_name}/Info.plist")

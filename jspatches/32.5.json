@@ -1,0 +1,12 @@
+{
+  "twitch": "32.5",
+  "size": 34649932,
+  "patches": [
+    {
+      "name": "landscape-reply-line",
+      "offset": 25778790,
+      "old": "9000ce73",
+      "new": "9000d945"
+    }
+  ]
+}
