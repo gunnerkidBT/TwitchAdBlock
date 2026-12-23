@@ -5,26 +5,26 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
-## Next version
+## v0.1.39 — December 22, 2026
+
+**Highlight Replies and Mentions** (Chat settings, off by default). Messages
+that reply to you or @mention you get a green highlight, so you can spot them in
+a busy chat.
+
+**New deleted message style: Red and Crossed Out.** Deleted Message Style has
+a third choice that shows the red highlight and a line through the text, so
+deleted messages stand out from other highlights.
 
 **Hide Followers-Only and Unique Chat Bar** (Declutter: Chat, off by default).
 Removes the bar above the chat box that says chat is in followers-only or unique
 chat mode, giving that space back to chat. If a message can't be sent, chat
 still tells you why.
 
-**New deleted message style: Red and Crossed Out.** Deleted Message Style has
-a third choice that shows the red highlight and a line through the text, so
-deleted messages stand out from other highlights.
+**See what a reply answers in landscape and iPad chat.** There, Twitch marks a
+reply with only the name it answers. Tap that name to see the message.
 
 **The sponsor logo stays hidden after returning to the app.** Unlocking the
 phone during background play could bring back a sponsor's logo above chat.
-
-**Highlight Replies and Mentions** (Chat settings, off by default). Messages
-that reply to you or @mention you get a green highlight, so you can spot them in
-a busy chat.
-
-**See what a reply answers in landscape and iPad chat.** There, Twitch marks a
-reply with only the name it answers. Tap that name to see the message.
 
 **Smoother streams with 7TV Paints on.** When new paints arrived, chat redrew
 every line several times in a few seconds, which could make the stream stutter.
