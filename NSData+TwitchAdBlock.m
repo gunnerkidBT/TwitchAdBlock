@@ -889,6 +889,19 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
                 os_log(OS_LOG_DEFAULT, "[TWAB-Hide] removed the sponsor strip under the player");
             }
         }
+        // The sponsor's logo (Marvel Rivals, issue #39): asked for again when
+        // the app comes back from the background, after the stream opened clean.
+        if (adBlock && [opName isEqualToString:@"SponsorBannerEligibility"]) {
+            NSMutableDictionary *e = twab_dig(op, @[@"data", @"sponsorBannerEligibility"]);
+            if ([e isKindOfClass:NSMutableDictionary.class] &&
+                ([e[@"shouldShowSponsorLogo"] boolValue] || (e[@"sponsor"] && e[@"sponsor"] != (id)kCFNull))) {
+                e[@"shouldShowSponsorLogo"] = @NO;
+                e[@"sponsor"] = NSNull.null;
+                dirty = YES;
+                twab_featureWorked(@"hide-sponsor-logo");
+                os_log(OS_LOG_DEFAULT, "[TWAB-Hide] removed the sponsor logo");
+            }
+        }
         if (stripWatchLimit) twab_neutralizeWatchLimits(op[@"data"], &dirty);
         if (hideAdFree && [opName isEqualToString:@"TurboUpsellButton"] &&
             [op[@"data"] isKindOfClass:NSMutableDictionary.class]) {

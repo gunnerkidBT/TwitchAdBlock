@@ -1691,8 +1691,10 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
   }
   if ([delegate isKindOfClass:objc_getClass("RCTHTTPRequestHandler")]) {
     BOOL needHold = NO;
-    if ([tweakDefaults boolForKey:TWABKeyAdBlockEnabled] && twab_requestNamesOperation(orig, @"ChannelSkins"))
-      needHold = YES;  // the sponsor strip between player and chat
+    if ([tweakDefaults boolForKey:TWABKeyAdBlockEnabled] &&
+        (twab_requestNamesOperation(orig, @"ChannelSkins") ||               // the sponsor strip between player and chat
+         twab_requestNamesOperation(orig, @"SponsorBannerEligibility")))   // the sponsor's logo (issue #39)
+      needHold = YES;
     if (!needHold && [tweakDefaults boolForKey:TWABKeyHideLeaderboard] &&
         (twab_requestNamesOperation(orig, @"ChannelLeaderboards") ||
          twab_requestNamesOperation(orig, @"CampaignTopSupporters") ||

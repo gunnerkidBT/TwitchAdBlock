@@ -174,6 +174,7 @@ static const char *const twab_gqlDeps[] = {
     "ProfileVideos",
     "SendChatMessage",
     "SkylineVodChatReplayComments",
+    "SponsorBannerEligibility",
     "UserVideos",
     "VideoByIdentifier",
     "VideoCommentsByContentOffset",

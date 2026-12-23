@@ -7,6 +7,9 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**The sponsor logo stays hidden after returning to the app.** Unlocking the
+phone during background play could bring back a sponsor's logo above chat.
+
 **Highlight Replies and Mentions** (Chat settings, off by default). Messages
 that reply to you or @mention you get a green highlight, so you can spot them in
 a busy chat.
