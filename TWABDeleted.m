@@ -263,6 +263,7 @@ BOOL twab_deletedNumberHistory(id data) {
         else [frags addObject:[@{@"text": marker, @"content": NSNull.null} mutableCopy]];
         n++;
     }
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] chat history: %lu of %lu messages numbered", (unsigned long)n, (unsigned long)msgs.count);
     return n > 0;
 }
 
@@ -344,7 +345,9 @@ BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString
         if (msgId.length) {
             NSNumber *n = twab_delNumbers[msgId];
             if (n) [found addIndex:n.unsignedIntegerValue];
-            NSArray *entry = text.length ? @[login, text] : nil;
+            // Found by name and text only when its line has no number (your
+            // own messages): a numbered one is found by its number alone.
+            NSArray *entry = text.length && !n ? @[login, text] : nil;
             if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
             if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
         } else {
@@ -414,10 +417,9 @@ static BOOL twab_delSameText(NSString *drawn, NSString *text) {
         if (r.location == NSNotFound || (i == 0 && r.location != 0)) return NO;
         at = NSMaxRange(r);
     }
-    if (words) return YES;
-    NSUInteger n = 0;
-    for (NSString *w in [text componentsSeparatedByString:@" "]) if (w.length) n++;
-    return n == parts.count - 1;
+    // Only emotes: any line from the same person with as many emotes would
+    // match, so it isn't counted as the same.
+    return words > 0;
 }
 
 static BOOL twab_delByName;  // how the last one was found, for the log
