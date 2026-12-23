@@ -2339,7 +2339,8 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
     }
 #endif
     BOOL highlight = [tweakDefaults boolForKey:TWABKeyHighlightMentions];
-    if ((!emotes && !keepDeleted && !highlight) || !s.length) return nil;
+    BOOL hideModes = [tweakDefaults boolForKey:TWABKeyHideChatModeBar];
+    if ((!emotes && !keepDeleted && !highlight && !hideModes) || !s.length) return nil;
     // Fast bail for non-IRC frames. Twitch IRC lines always start with
     // `@` (tagged), `:` (prefixed), or a command word — for the chat
     // socket that's PING/PONG. Anything else is a different protocol
@@ -2389,6 +2390,29 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
             extern void twab_deletedChatOpened(void);
             twab_deletedChatOpened();
         }
+        // Hide Followers-Only and Unique Chat Bar: the app is told those modes
+        // are off, so its bar isn't shown. The chat server still enforces them.
+        NSString *modesOff = nil;
+        if (hideModes && [command isEqualToString:@"ROOMSTATE"] && [line hasPrefix:@"@"]) {
+            static NSRegularExpression *followers, *unique;
+            static dispatch_once_t onceModes;
+            dispatch_once(&onceModes, ^{
+                followers = [NSRegularExpression regularExpressionWithPattern:@"(?<=[@;])followers-only=[0-9]+" options:0 error:nil];
+                unique = [NSRegularExpression regularExpressionWithPattern:@"(?<=[@;])r9k=1(?=[; ])" options:0 error:nil];
+            });
+            NSString *tags = [line substringToIndex:[line rangeOfString:@" "].location];
+            NSRange all = NSMakeRange(0, tags.length);
+            BOOL fol = [followers numberOfMatchesInString:tags options:0 range:all] > 0;
+            BOOL uni = [unique numberOfMatchesInString:tags options:0 range:all] > 0;
+            if (fol || uni) {
+                NSString *off = [followers stringByReplacingMatchesInString:tags options:0 range:all withTemplate:@"followers-only=-1"];
+                off = [unique stringByReplacingMatchesInString:off options:0 range:NSMakeRange(0, off.length) withTemplate:@"r9k=0"];
+                os_log(OS_LOG_DEFAULT, "[TWAB-Hide] chat modes bar: followers-only %{public}s, unique chat %{public}s",
+                       fol && ![tags containsString:@"followers-only=-1"] ? "hidden" : "-", uni ? "hidden" : "-");
+                modesOff = [off stringByAppendingString:[line substringFromIndex:tags.length]];
+                twab_featureWorked(@"hide-chat-modes");
+            }
+        }
         NSString *notice = keepDeleted && [command hasPrefix:@"CLEAR"] ? twab_moderationNotice(line) : nil;
         if (notice) {
             // No note: a line the chat ignores, so the frame is never empty.
@@ -2396,7 +2420,7 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
             changed = YES;
             continue;
         }
-        NSString *mod = nil;
+        NSString *mod = modesOff;
         if (emotes) {
             if (message) mod = twab_injectIRCEmotes(line);
             else twab_observeIRCLine(line);  // ROOMSTATE preload

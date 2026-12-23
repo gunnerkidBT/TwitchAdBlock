@@ -37,6 +37,8 @@
  "settings.hidebits.title": "Ocultar el botón de Bits",
  "settings.hidechannelbar.desc": "Quita la barra debajo del vídeo para dejar más espacio al chat. Toca el vídeo para ver la información y los botones del canal.",
  "settings.hidechannelbar.title": "Ocultar la barra del canal",
+ "settings.hidechatmodes.desc": "Quita la barra sobre el cuadro de chat que indica que el chat está en modo solo seguidores o chat único. Si un mensaje no se puede enviar, el chat te sigue diciendo por qué. Se aplica la próxima vez que abras un canal.",
+ "settings.hidechatmodes.title": "Ocultar barra de solo seguidores y chat único",
  "settings.hideclipbutton.desc": "Quita el botón de clip de los controles del reproductor.",
  "settings.hideclipbutton.title": "Ocultar el botón de clip",
  "settings.hidecommunity.desc": "Quita los banners de la comunidad que aparecen sobre el chat (mensajes fijados, Trenes del Hype, predicciones, encuestas, metas de suscripciones y Drops).",

@@ -68,6 +68,8 @@ extern NSString *const TWABKeyHideSubscribe;
 // BOOL - Declutter: remove the Bits (cheer) button from the chat box.
 extern NSString *const TWABKeyHideBits;
 extern NSString *const TWABKeyHideSharedChatBanner;
+// BOOL - Declutter: no followers-only / unique chat bar above the chat box.
+extern NSString *const TWABKeyHideChatModeBar;
 // BOOL - Declutter: remove the bar under the player and let chat use its space.
 // Its buttons come back while the channel info panel is open.
 extern NSString *const TWABKeyHideChannelBar;

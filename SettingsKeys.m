@@ -30,6 +30,7 @@ NSString *const TWABKeyHideLeaderboard           = @"TWHideLeaderboard";
 NSString *const TWABKeyHideSubscribe             = @"TWHideSubscribe";
 NSString *const TWABKeyHideBits                  = @"TWHideBits";
 NSString *const TWABKeyHideSharedChatBanner     = @"TWHideSharedChatBanner";
+NSString *const TWABKeyHideChatModeBar          = @"TWHideChatModeBar";
 NSString *const TWABKeyHideChannelBar            = @"TWHideChannelBar";
 NSString *const TWABKeyHideExtensions            = @"TWHideExtensions";
 NSString *const TWABKeyHideSubGoal               = @"TWHideSubGoal";

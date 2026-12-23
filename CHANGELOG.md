@@ -7,6 +7,11 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**Hide Followers-Only and Unique Chat Bar** (Declutter: Chat, off by default).
+Removes the bar above the chat box that says chat is in followers-only or unique
+chat mode, giving that space back to chat. If a message can't be sent, chat
+still tells you why.
+
 **New deleted message style: Red and Crossed Out.** Deleted Message Style has
 a third choice that shows the red highlight and a line through the text, so
 deleted messages stand out from other highlights.

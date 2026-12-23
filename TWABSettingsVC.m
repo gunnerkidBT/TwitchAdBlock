@@ -2069,7 +2069,7 @@ static NSString *twab_storageTitle(NSInteger mb) {
 - (NSArray<NSString *> *)declutterRowsForSection:(NSInteger)section {
     switch (section) {
         case 4: return @[@"channelbar", @"subscribe", @"extensions", @"leaderboard", @"clip"];
-        case 5: return @[@"bits", @"sharedchat", @"picker", @"communitylink"];
+        case 5: return @[@"bits", @"sharedchat", @"chatmodes", @"picker", @"communitylink"];
         case 9: {
             NSMutableArray *rows = [@[@"community"] mutableCopy];
             if ([tweakDefaults boolForKey:TWABKeyHideCommunityHighlights])
@@ -2095,6 +2095,8 @@ static NSString *twab_storageTitle(NSInteger mb) {
         return [self switchCellWithTitle:LOC(@"settings.hideclipbutton.title", @"Hide Clip Button") subtitle:LOC(@"settings.hideclipbutton.desc", @"Remove the clip button from the player controls.") on:[tweakDefaults boolForKey:TWABKeyHideClipButton] action:@selector(hideClipButtonSwitchChanged:) identifier:@"HideClipButtonSwitch"];
     if ([name isEqualToString:@"bits"])
         return [self switchCellWithTitle:LOC(@"settings.hidebits.title", @"Hide Bits Button") subtitle:LOC(@"settings.hidebits.desc", @"Remove the cheering button from the chat box.") on:[tweakDefaults boolForKey:TWABKeyHideBits] action:@selector(hideBitsSwitchChanged:) identifier:@"HideBitsSwitch"];
+    if ([name isEqualToString:@"chatmodes"])
+        return [self switchCellWithTitle:LOC(@"settings.hidechatmodes.title", @"Hide Followers-Only and Unique Chat Bar") subtitle:LOC(@"settings.hidechatmodes.desc", @"Remove the bar above the chat box that says chat is in followers-only or unique chat mode. If a message can't be sent, chat still tells you why. Applies when you next open a channel.") on:[tweakDefaults boolForKey:TWABKeyHideChatModeBar] action:@selector(hideChatModeBarSwitchChanged:) identifier:@"HideChatModeBarSwitch"];
     if ([name isEqualToString:@"sharedchat"])
         return [self switchCellWithTitle:LOC(@"settings.hidesharedchat.title", @"Hide Shared Chat Banner") subtitle:LOC(@"settings.hidesharedchat.desc", @"Remove the \"Live and Sharing Chat With\" banner above chat. Chat is still shared; messages from other channels keep their channel icon.") on:[tweakDefaults boolForKey:TWABKeyHideSharedChatBanner] action:@selector(hideSharedChatSwitchChanged:) identifier:@"HideSharedChatSwitch"];
     if ([name isEqualToString:@"picker"])
@@ -2135,6 +2137,10 @@ static NSString *twab_storageTitle(NSInteger mb) {
     } else if (!sw.on && style) {
         [self.tableView deleteRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
     }
+}
+
+- (void)hideChatModeBarSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyHideChatModeBar];
 }
 
 - (void)highlightMentionsSwitchChanged:(UISwitch *)sw {
@@ -2484,7 +2490,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
               TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
-              TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner,
+              TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner, TWABKeyHideChatModeBar,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,
               TWABKeyHideCommunityHighlights,
               TWABKeyHidePinnedMessages, TWABKeyHideHypeTrains,
