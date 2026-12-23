@@ -31,6 +31,8 @@
  "settings.emotestorage.title": "Almacenamiento de emoticonos",
  "settings.fixagegate.desc": "Supera la pantalla de verificación de edad de Twitch cuando no acepta el rango de edad que compartes y sigue apareciendo.",
  "settings.fixagegate.title": "Arreglar la verificación de edad bloqueada",
+ "settings.fullreply.desc": "Muestra todo el mensaje al que responde una respuesta, no solo su primera línea. Se aplica a los mensajes nuevos.",
+ "settings.fullreply.title": "Mostrar respuesta completa",
  "settings.hideadfree.desc": "Quita el botón de Turbo de la pestaña Siguiendo y de tu perfil.",
  "settings.hideadfree.title": "Ocultar el botón «Sin anuncios»",
  "settings.hidebits.desc": "Quita el botón para enviar Cheers del cuadro de chat.",

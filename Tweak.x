@@ -15,6 +15,11 @@
 #import "TWABProxyPool.h"
 #import "TWABRemoteProxies.h"
 
+// RN's TextMeasurement (size + attachments vector) and TextLayoutContext, by
+// size only: they're passed through untouched.
+typedef struct { double width, height; void *a, *b, *c; } TWABTextMeasurement;
+typedef struct { double pointScaleFactor; int64_t surfaceId; } TWABTextLayoutContext;
+
 NSUserDefaults *tweakDefaults;
 TWAdBlockAssetResourceLoaderDelegate *assetResourceLoaderDelegate;
 
@@ -3101,7 +3106,27 @@ extern void twab_deletedClear(UIView *para);
 
 static NSAttributedString *twab_chatLayoutText(NSAttributedString *orig);
 
+static void twab_liftReplyLineLimit(NSAttributedString *s, void *paragraphAttributes) {
+  if (!paragraphAttributes || *(int32_t *)paragraphAttributes != 1) return;
+  if (![tweakDefaults boolForKey:TWABKeyFullReplyText]) return;
+  extern BOOL twab_replyIsContextLine(NSString *s);
+  if (twab_replyIsContextLine(s.string)) *(int32_t *)paragraphAttributes = 0;
+}
+
 %hook RCTTextLayoutManager
+// Show Full Reply Text: the line over a reply isn't cut to one line. Twitch's
+// paragraph attributes (a C++ struct, passed by address) start with the most
+// lines to show; measuring reads it twice, so it's lifted on the way in.
+- (TWABTextMeasurement)measureNSAttributedString:(NSAttributedString *)s paragraphAttributes:(void *)paragraphAttributes layoutContext:(TWABTextLayoutContext)layoutContext layoutConstraints:(const void *)layoutConstraints {
+  twab_liftReplyLineLimit(s, paragraphAttributes);
+  return %orig;
+}
+// Drawing gets Twitch's C++ text, so there the limit is lifted where the
+// text is laid out.
+- (NSTextStorage *)_textStorageAndLayoutManagerWithAttributesString:(NSAttributedString *)s paragraphAttributes:(void *)paragraphAttributes size:(CGSize)size {
+  twab_liftReplyLineLimit(s, paragraphAttributes);
+  return %orig;
+}
 - (NSAttributedString *)_nsAttributedStringFromAttributedString:(const void *)attributedString {
   NSAttributedString *laid = twab_chatLayoutText(%orig);
   // Issue #38: the viewer card's timeout rows show your lengths.

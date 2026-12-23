@@ -55,6 +55,8 @@ extern NSString *const TWABKeyDeletedStyle;
 // BOOL - green highlight on chat messages that reply to you or @mention you.
 // Default NO.
 extern NSString *const TWABKeyHighlightMentions;
+// BOOL - the "Replying to @name: message" line over a reply isn't cut to one line.
+extern NSString *const TWABKeyFullReplyText;
 extern NSString *const TWABKeyRemoveChatDelay;
 // BOOL - when YES, the Live page's "From channels you follow" bar of clips /
 // recaps (GraphQL op AnnouncementsRecapsBar) is emptied so it isn't shown.

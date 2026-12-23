@@ -72,6 +72,8 @@ static const TWABHookEntry twab_hookList[] = {
     {"RCTHTTPRequestHandler", "URLSession:task:didCompleteWithError:", '-', "", "Tweak.x"},
     {"NSLayoutManager", "drawGlyphsForGlyphRange:atPoint:", '-', "", "Tweak.x"},
     {"RCTParagraphTextView", "drawRect:", '-', "", "Tweak.x"},
+    {"RCTTextLayoutManager", "measureNSAttributedString:paragraphAttributes:layoutContext:layoutConstraints:", '-', "", "Tweak.x"},
+    {"RCTTextLayoutManager", "_textStorageAndLayoutManagerWithAttributesString:paragraphAttributes:size:", '-', "", "Tweak.x"},
     {"RCTTextLayoutManager", "_nsAttributedStringFromAttributedString:", '-', "", "Tweak.x"},
     {"RCTParagraphComponentView", "layoutSubviews", '-', "", "Tweak.x"},
     {"RCTParagraphComponentView", "prepareForRecycle", '-', "", "Tweak.x"},

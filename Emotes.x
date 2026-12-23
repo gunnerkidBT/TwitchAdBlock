@@ -2340,7 +2340,8 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
 #endif
     BOOL highlight = [tweakDefaults boolForKey:TWABKeyHighlightMentions];
     BOOL hideModes = [tweakDefaults boolForKey:TWABKeyHideChatModeBar];
-    if ((!emotes && !keepDeleted && !highlight && !hideModes) || !s.length) return nil;
+    BOOL fullReply = [tweakDefaults boolForKey:TWABKeyFullReplyText];  // replies are remembered below
+    if ((!emotes && !keepDeleted && !highlight && !hideModes && !fullReply) || !s.length) return nil;
     // Fast bail for non-IRC frames. Twitch IRC lines always start with
     // `@` (tagged), `:` (prefixed), or a command word — for the chat
     // socket that's PING/PONG. Anything else is a different protocol

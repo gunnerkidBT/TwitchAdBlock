@@ -7,6 +7,10 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**Show Full Reply Text** (Chat settings, off by default). The "Replying to
+@name: message" line above a reply shows the whole message, not just its first
+line.
+
 **Landscape and iPad chat show what a reply answers, like portrait.** Replies
 now have the "Replying to @name: message" line above them, with emotes, in
 place of the small name tag. (IPA only; on jailbroken phones, tap the name tag

@@ -27,6 +27,8 @@ static NSObject *twab_replyLock(void) {
 // Under twab_replyLock.
 static NSMutableDictionary<NSString *, NSArray<NSString *> *> *twab_replies;  // reply's id -> [name, message]
 static NSMutableArray<NSString *> *twab_replyOrder;                           // oldest first
+static NSCountedSet<NSString *> *twab_replyParents;                          // lowercased names replied to
+static NSString *twab_replyLead;                                             // "Replying to " in the app's language
 
 // IRC tag values escape ";", space, "\", CR and LF.
 static NSString *twab_ircUnescape(NSString *v) {
@@ -55,9 +57,14 @@ void twab_replyRemember(NSString *msgId, NSString *parentName, NSString *parentB
             twab_replies = [NSMutableDictionary dictionary];
             twab_replyOrder = [NSMutableArray array];
         }
-        if (!twab_replies[msgId]) [twab_replyOrder addObject:msgId];
+        if (!twab_replyParents) twab_replyParents = [NSCountedSet set];
+        if (!twab_replies[msgId]) {
+            [twab_replyOrder addObject:msgId];
+            [twab_replyParents addObject:[entry[0] lowercaseString]];
+        }
         twab_replies[msgId] = entry;
         while (twab_replyOrder.count > kMaxReplies) {
+            [twab_replyParents removeObject:[twab_replies[twab_replyOrder.firstObject][0] lowercaseString]];
             [twab_replies removeObjectForKey:twab_replyOrder.firstObject];
             [twab_replyOrder removeObjectAtIndex:0];
         }
@@ -146,4 +153,43 @@ void twab_replyPillLaidOut(UIView *pill) {
     objc_setAssociatedObject(pill, &twab_replyTapKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     static int logs;
     if (logs++ < 1) os_log(OS_LOG_DEFAULT, "[TWAB-Reply] reply tags can be tapped");
+}
+
+// ─── Show Full Reply Text ───────────────────────────────────────────────────
+// Twitch cuts the "Replying to @name: message" line over a reply to one line.
+// That line is found by "@name:" with a name a reply answered, or by the words
+// before the "@" once they're known (replies already in chat when it opened).
+
+static BOOL twab_replyInvisible(unichar c) {
+    return (c >= 0x2060 && c <= 0x206F) || (c >= 0x200B && c <= 0x200F) || c == 0xFEFF;
+}
+
+BOOL twab_replyIsContextLine(NSString *s) {
+    if (s.length < 4 || s.length > 2000) return NO;
+    NSString *fingerprint = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
+    if ([s rangeOfString:fingerprint].location != NSNotFound) return NO;  // a chat message
+    NSRange at = [s rangeOfString:@"@"];
+    if (at.location == NSNotFound || at.location > 60) return NO;
+    NSRange colon = [s rangeOfString:@":" options:0 range:NSMakeRange(at.location, MIN(s.length - at.location, 40))];
+    if (colon.location == NSNotFound) return NO;
+    NSMutableString *name = [NSMutableString string], *lead = [NSMutableString string];
+    for (NSUInteger i = NSMaxRange(at); i < colon.location; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (!twab_replyInvisible(c)) [name appendFormat:@"%C", c];
+    }
+    for (NSUInteger i = 0; i < at.location; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (!twab_replyInvisible(c)) [lead appendFormat:@"%C", c];
+    }
+    if (!name.length || [name rangeOfString:@" "].location != NSNotFound) return NO;
+    @synchronized (twab_replyLock()) {
+        if ([twab_replyParents countForObject:name.lowercaseString]) {
+            if (lead.length && ![lead isEqualToString:twab_replyLead]) {
+                twab_replyLead = [lead copy];
+                os_log(OS_LOG_DEFAULT, "[TWAB-Reply] reply lines found: shown in full");
+            }
+            return YES;
+        }
+        return twab_replyLead.length && [lead isEqualToString:twab_replyLead];
+    }
 }

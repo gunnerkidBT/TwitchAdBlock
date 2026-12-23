@@ -520,7 +520,7 @@ static NSString *twab_launchText(const char *english) {
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @9, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
-                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @15, @8] : @[@4, @2, @15, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @15, @16, @8] : @[@4, @2, @15, @16, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
@@ -775,6 +775,13 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                          action:@selector(keepDeletedSwitchChanged:)
                                      identifier:@"KeepDeletedSwitch"];
             if (indexPath.row == 14) return [self deletedStyleCell];
+            if (indexPath.row == 16)
+                return [self switchCellWithTitle:LOC(@"settings.fullreply.title", @"Show Full Reply Text")
+                                        subtitle:LOC(@"settings.fullreply.desc",
+                                                     @"Show the whole message a reply answers, not just its first line. Applies to new messages.")
+                                             on:[tweakDefaults boolForKey:TWABKeyFullReplyText]
+                                         action:@selector(fullReplySwitchChanged:)
+                                     identifier:@"FullReplySwitch"];
             if (indexPath.row == 15)
                 return [self switchCellWithTitle:LOC(@"settings.mentions.title", @"Highlight Replies and Mentions")
                                         subtitle:LOC(@"settings.mentions.desc",
@@ -1930,9 +1937,10 @@ static BOOL twab_hasDeferredMenus(void) {
 // Rows 8 and 9 are Remove Chat Delay and 7TV Name Paints; Reload Emotes stays at row 7.
 // Rows 10-12: the viewer card's three timeout lengths (issue #38); 13: the
 // one-tap Timeout button (Mod View). 14: Deleted Message Style, shown while
-// Keep Deleted Messages is on. 15: Highlight Replies and Mentions.
+// Keep Deleted Messages is on. 15: Highlight Replies and Mentions. 16: Show
+// Full Reply Text.
 - (NSInteger)chatRowCount {
-    return 16;
+    return 17;
 }
 
 extern NSArray<NSNumber *> *twab_timeoutChoices(void);
@@ -2137,6 +2145,10 @@ static NSString *twab_storageTitle(NSInteger mb) {
     } else if (!sw.on && style) {
         [self.tableView deleteRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
     }
+}
+
+- (void)fullReplySwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyFullReplyText];
 }
 
 - (void)hideChatModeBarSwitchChanged:(UISwitch *)sw {
@@ -2488,7 +2500,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyFullReplyText, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner, TWABKeyHideChatModeBar,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,
