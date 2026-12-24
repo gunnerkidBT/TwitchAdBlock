@@ -13,6 +13,8 @@ was just emotes) could get marked as deleted too, and stay marked after
 reopening chat. Now only the deleted message is marked. As a moderator, with
 the Crossed Out style, deleted messages are now faded too, so messages that are
 only emotes show as deleted as well.
+With 7TV/BTTV/FFZ emotes turned off, messages already in chat when it opened
+weren't always recognised when deleted; now they are.
 
 **Show Full Reply Text** (Chat settings, off by default). The "Replying to
 @name: message" line above a reply shows the whole message, not just its first

@@ -402,7 +402,8 @@ NSUInteger twab_deletedTestMarkLast(NSUInteger count) {
 #endif
 
 // Does a drawn line (emotes are U+FFFC in it) show this text?
-static BOOL twab_delSameText(NSString *drawn, NSString *text) {
+// 0: no; 1: same text; 2: only emotes, as many as the text has words.
+static int twab_delSameText(NSString *drawn, NSString *text) {
     NSMutableString *clean = [NSMutableString string];
     for (NSUInteger i = 0; i < drawn.length; i++) {
         unichar c = [drawn characterAtIndex:i];
@@ -412,19 +413,34 @@ static BOOL twab_delSameText(NSString *drawn, NSString *text) {
     NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
     text = [text stringByTrimmingCharactersInSet:ws];
     NSArray<NSString *> *parts = [clean componentsSeparatedByString:@"\uFFFC"];
-    if (parts.count == 1) return [[clean stringByTrimmingCharactersInSet:ws] isEqualToString:text];
+    if (parts.count == 1) return [[clean stringByTrimmingCharactersInSet:ws] isEqualToString:text] ? 1 : 0;
     NSUInteger at = 0, words = 0;
     for (NSUInteger i = 0; i < parts.count; i++) {
         NSString *p = [parts[i] stringByTrimmingCharactersInSet:ws];
         if (!p.length) continue;
         words++;
         NSRange r = [text rangeOfString:p options:0 range:NSMakeRange(at, text.length - at)];
-        if (r.location == NSNotFound || (i == 0 && r.location != 0)) return NO;
+        if (r.location == NSNotFound || (i == 0 && r.location != 0)) return 0;
         at = NSMaxRange(r);
     }
-    // Only emotes: any line from the same person with as many emotes would
-    // match, so it isn't counted as the same.
-    return words > 0;
+    if (words) return 1;
+    NSUInteger n = 0;
+    for (NSString *w in [text componentsSeparatedByString:@" "]) if (w.length) n++;
+    return n == parts.count - 1 ? 2 : 0;
+}
+
+// Only emotes: another line from the same person with as many emotes would
+// match too, so the first line found keeps it.
+static NSMutableDictionary<NSArray *, NSString *> *twab_delClaims;
+static BOOL twab_delClaim(NSArray *entry, NSString *line) {
+    if (!twab_delClaims) twab_delClaims = [NSMutableDictionary dictionary];
+    NSString *owner = twab_delClaims[entry];
+    if (!owner) {
+        if (twab_delClaims.count > 100) [twab_delClaims removeAllObjects];
+        twab_delClaims[entry] = line;
+        return YES;
+    }
+    return [owner isEqualToString:line];
 }
 
 static BOOL twab_delByName;  // how the last one was found, for the log
@@ -442,6 +458,16 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
     BOOL more;
     NSUInteger n = twab_delNumberIn(s, &more);
     twab_delByName = !n;
+    // How many chat lines carry their number, for the log.
+    static NSUInteger withNumber, without, loggedWith, loggedWithout;
+    static CFAbsoluteTime loggedAt;
+    if (n) withNumber++; else without++;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - loggedAt > 15 && (withNumber != loggedWith || without != loggedWithout)) {
+        os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] chat lines drawn: %lu with a number, %lu without (last %.0f s)",
+               (unsigned long)(withNumber - loggedWith), (unsigned long)(without - loggedWithout), loggedAt ? now - loggedAt : 0);
+        loggedWith = withNumber; loggedWithout = without; loggedAt = now;
+    }
     BOOL diag = twab_delDiagLeft > 0;
     if (diag) twab_delDiagLeft--;
     @synchronized (twab_delLock()) {
@@ -471,12 +497,14 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
                 NSUInteger parts = [body componentsSeparatedByString:@"\uFFFC"].count;
                 NSMutableString *u = [NSMutableString string];
                 for (NSUInteger i = 0; i < MIN(body.length, (NSUInteger)4); i++) [u appendFormat:@"%04X ", [body characterAtIndex:i]];
-                os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: name matches, line %lu characters (%lu parts, starts %{public}@, struck %d), deleted text %lu characters, same %d",
+                os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: name matches, line %lu characters (%lu parts, starts %{public}@, struck %d), deleted text %lu characters, same %d / %d",
                        (unsigned long)body.length, (unsigned long)parts, u, before != nil, (unsigned long)e[1].length,
-                       twab_delSameText(body, e[1]) || (before && twab_delSameText(before, e[1])));
+                       twab_delSameText(body, e[1]), before ? twab_delSameText(before, e[1]) : 0);
             }
-            if (twab_delSameText(body, e[1])) return YES;
-            if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
+            int same = twab_delSameText(body, e[1]);
+            if (same == 1 || (same == 2 && twab_delClaim(e, s))) return YES;
+            same = before ? twab_delSameText(before, e[1]) : 0;
+            if (same == 1 || (same == 2 && twab_delClaim(e, s))) { twab_delByTwitch = YES; return YES; }
         }
         if (diag && !nameHit) os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: line without number, other name");
     }
