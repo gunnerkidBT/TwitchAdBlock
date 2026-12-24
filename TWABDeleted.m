@@ -36,6 +36,7 @@ static NSObject *twab_delLock(void) {
 static NSMutableDictionary<NSString *, NSNumber *> *twab_delNumbers;    // message id -> number
 static NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *twab_delInfo;  // number -> [id, login, room id]
 static NSMutableIndexSet *twab_delMarked;                                // numbers of deleted messages
+static int twab_delDiagLeft;  // lines still to describe in the log after a deletion
 static NSMutableArray<NSArray<NSString *> *> *twab_delByText;           // [login, text], for lines without a number
 static NSUInteger twab_delNext = 1;
 static NSMutableIndexSet *twab_delMine;                                  // numbers of replies to you and @mentions of you
@@ -345,11 +346,15 @@ BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString
         if (msgId.length) {
             NSNumber *n = twab_delNumbers[msgId];
             if (n) [found addIndex:n.unsignedIntegerValue];
-            // Found by name and text only when its line has no number (your
-            // own messages): a numbered one is found by its number alone.
-            NSArray *entry = text.length && !n ? @[login, text] : nil;
+            // Also by name and text: lines without a number, and the line
+            // Twitch redraws itself for moderators (it drops the number).
+            NSArray *entry = text.length ? @[login, text] : nil;
             if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
             if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
+            NSUInteger objs = [text componentsSeparatedByString:@"\uFFFC"].count - 1;
+            os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] deleted message: numbered %d, %lu characters, %lu emote marks, %lu remembered by text",
+                   n != nil, (unsigned long)text.length, (unsigned long)objs, (unsigned long)twab_delByText.count);
+            twab_delDiagLeft = 12;
         } else {
             [twab_delInfo enumerateKeysAndObjectsUsingBlock:^(NSNumber *n, NSArray<NSString *> *info, BOOL *stop) {
                 if ([info[1] isEqualToString:login] && (!room.length || [info[2] isEqualToString:room]))
@@ -431,10 +436,14 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
     if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return NO;
     NSString *sep = [NSString stringWithFormat:@"%C: %C", (unichar)0x2069, (unichar)0x2068];
     NSRange end = [s rangeOfString:sep];
-    if (end.location == NSNotFound) return NO;
+    if (end.location == NSNotFound) {
+        return NO;
+    }
     BOOL more;
     NSUInteger n = twab_delNumberIn(s, &more);
     twab_delByName = !n;
+    BOOL diag = twab_delDiagLeft > 0;
+    if (diag) twab_delDiagLeft--;
     @synchronized (twab_delLock()) {
         if (n) {
             if (![twab_delMarked containsIndex:n]) return NO;
@@ -454,11 +463,22 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
         if (paren.location != NSNotFound && paren.location > 0 &&
             [[ts attribute:NSStrikethroughStyleAttributeName atIndex:NSMaxRange(end) effectiveRange:NULL] integerValue])
             before = [body substringToIndex:paren.location];
+        BOOL nameHit = NO;
         for (NSArray<NSString *> *e in twab_delByText) {
             if (![name isEqualToString:e[0]] && ![name hasSuffix:[NSString stringWithFormat:@"(%@)", e[0]]]) continue;
+            nameHit = YES;
+            if (diag) {
+                NSUInteger parts = [body componentsSeparatedByString:@"\uFFFC"].count;
+                NSMutableString *u = [NSMutableString string];
+                for (NSUInteger i = 0; i < MIN(body.length, (NSUInteger)4); i++) [u appendFormat:@"%04X ", [body characterAtIndex:i]];
+                os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: name matches, line %lu characters (%lu parts, starts %{public}@, struck %d), deleted text %lu characters, same %d",
+                       (unsigned long)body.length, (unsigned long)parts, u, before != nil, (unsigned long)e[1].length,
+                       twab_delSameText(body, e[1]) || (before && twab_delSameText(before, e[1])));
+            }
             if (twab_delSameText(body, e[1])) return YES;
             if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
         }
+        if (diag && !nameHit) os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: line without number, other name");
     }
     return NO;
 }
@@ -547,7 +567,8 @@ static void twab_delPlace(UIView *para, CALayer *layer) {
 
 static void twab_delSetFaded(UIView *para, BOOL faded) {
     BOOL was = objc_getAssociatedObject(para, &twab_delFadedKey) != nil;
-    if (was == faded) return;
+    // Twitch sets the view's opacity again when it redraws a deleted line.
+    if (was == faded && (!faded || para.alpha == 0.5)) return;
     para.alpha = faded ? 0.5 : 1;
     objc_setAssociatedObject(para, &twab_delFadedKey, faded ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -575,8 +596,8 @@ void twab_deletedDrawEnd(UIView *textView) {
     twab_delDrawing = NO;
     UIView *para = textView.superview;
     if (!para) return;
-    // Crossed Out on a line Twitch crossed out already: nothing to add.
-    if (twab_delHit && twab_delByTwitch && twab_delFadeStyle()) { twab_deletedClear(para); return; }
+    // Crossed Out on a line Twitch crossed out already: it's faded too, as
+    // Twitch's line doesn't go through emotes.
     // Deleted wins over a reply or mention.
     BOOL deleted = twab_delHit;
     if (!deleted && !twab_delMineHit) { twab_deletedClear(para); return; }

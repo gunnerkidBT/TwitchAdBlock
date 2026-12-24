@@ -10,7 +10,9 @@ actually *does for you*, in normal words. Newest changes are at the top.
 **Keep Deleted Messages: deleting one message no longer marks another.** When
 a message was deleted, an earlier message from the same person (often one that
 was just emotes) could get marked as deleted too, and stay marked after
-reopening chat. Now only the deleted message is marked.
+reopening chat. Now only the deleted message is marked. As a moderator, with
+the Crossed Out style, deleted messages are now faded too, so messages that are
+only emotes show as deleted as well.
 
 **Show Full Reply Text** (Chat settings, off by default). The "Replying to
 @name: message" line above a reply shows the whole message, not just its first
