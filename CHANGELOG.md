@@ -18,7 +18,7 @@ weren't always recognised when deleted; now they are.
 
 **Show Full Reply Text** (Chat settings, off by default). The "Replying to
 @name: message" line above a reply shows the whole message, not just its first
-line.
+line. Restart Twitch after turning it on or off.
 
 **Landscape and iPad chat show what a reply answers, like portrait.** Replies
 now have the "Replying to @name: message" line above them, with emotes, in

@@ -778,7 +778,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
             if (indexPath.row == 16)
                 return [self switchCellWithTitle:LOC(@"settings.fullreply.title", @"Show Full Reply Text")
                                         subtitle:LOC(@"settings.fullreply.desc",
-                                                     @"Show the whole message a reply answers, not just its first line. Applies to new messages.")
+                                                     @"Show the whole message a reply answers, not just its first line. Restart Twitch after turning it on or off.")
                                              on:[tweakDefaults boolForKey:TWABKeyFullReplyText]
                                          action:@selector(fullReplySwitchChanged:)
                                      identifier:@"FullReplySwitch"];
