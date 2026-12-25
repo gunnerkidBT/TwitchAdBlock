@@ -429,19 +429,6 @@ static int twab_delSameText(NSString *drawn, NSString *text) {
     return n == parts.count - 1 ? 2 : 0;
 }
 
-// Only emotes: another line from the same person with as many emotes would
-// match too, so the first line found keeps it.
-static NSMutableDictionary<NSArray *, NSString *> *twab_delClaims;
-static BOOL twab_delClaim(NSArray *entry, NSString *line) {
-    if (!twab_delClaims) twab_delClaims = [NSMutableDictionary dictionary];
-    NSString *owner = twab_delClaims[entry];
-    if (!owner) {
-        if (twab_delClaims.count > 100) [twab_delClaims removeAllObjects];
-        twab_delClaims[entry] = line;
-        return YES;
-    }
-    return [owner isEqualToString:line];
-}
 
 static BOOL twab_delByName;  // how the last one was found, for the log
 static BOOL twab_delByTwitch;  // Twitch crossed the last one out itself
@@ -486,9 +473,18 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
         NSString *before = nil;
         NSRange paren = [body rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"(\uFF08"]
                                               options:NSBackwardsSearch];
-        if (paren.location != NSNotFound && paren.location > 0 &&
-            [[ts attribute:NSStrikethroughStyleAttributeName atIndex:NSMaxRange(end) effectiveRange:NULL] integerValue])
-            before = [body substringToIndex:paren.location];
+        if (paren.location != NSNotFound && paren.location > 0) {
+            NSString *head = [body substringToIndex:paren.location];
+            // Twitch's line doesn't go through emotes: a line of only emotes
+            // before "(Deleted by name)" counts too.
+            BOOL onlyEmotes = YES;
+            for (NSUInteger i = 0; i < head.length && onlyEmotes; i++) {
+                unichar c = [head characterAtIndex:i];
+                onlyEmotes = c == 0xFFFC || c == ' ' || twab_delInvisible(c);
+            }
+            if (onlyEmotes || [[ts attribute:NSStrikethroughStyleAttributeName atIndex:NSMaxRange(end) effectiveRange:NULL] integerValue])
+                before = head;
+        }
         BOOL nameHit = NO;
         for (NSArray<NSString *> *e in twab_delByText) {
             if (![name isEqualToString:e[0]] && ![name hasSuffix:[NSString stringWithFormat:@"(%@)", e[0]]]) continue;
@@ -501,10 +497,10 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
                        (unsigned long)body.length, (unsigned long)parts, u, before != nil, (unsigned long)e[1].length,
                        twab_delSameText(body, e[1]), before ? twab_delSameText(before, e[1]) : 0);
             }
-            int same = twab_delSameText(body, e[1]);
-            if (same == 1 || (same == 2 && twab_delClaim(e, s))) return YES;
-            same = before ? twab_delSameText(before, e[1]) : 0;
-            if (same == 1 || (same == 2 && twab_delClaim(e, s))) { twab_delByTwitch = YES; return YES; }
+            // A line of only emotes matches any line from that person with as
+            // many emotes: only Twitch's own marked line is taken as deleted.
+            if (twab_delSameText(body, e[1]) == 1) return YES;
+            if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
         }
         if (diag && !nameHit) os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: line without number, other name");
     }
