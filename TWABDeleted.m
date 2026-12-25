@@ -346,9 +346,12 @@ BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString
         if (msgId.length) {
             NSNumber *n = twab_delNumbers[msgId];
             if (n) [found addIndex:n.unsignedIntegerValue];
-            // Also by name and text: lines without a number, and the line
-            // Twitch redraws itself for moderators (it drops the number).
-            NSArray *entry = text.length ? @[login, text] : nil;
+            // Also by name and text: lines without a number (your own), and
+            // the line Twitch redraws itself for moderators (it drops the
+            // number). Where Twitch marks deleted lines itself, only its marked
+            // line counts: the same text sent again isn't deleted.
+            BOOL twitchMarks = twab_delTwitchMarks(channel, room);
+            NSArray *entry = text.length ? @[login, text, @(twitchMarks)] : nil;
             if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
             if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
             NSUInteger objs = [text componentsSeparatedByString:@"\uFFFC"].count - 1;
@@ -499,7 +502,7 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
             }
             // A line of only emotes matches any line from that person with as
             // many emotes: only Twitch's own marked line is taken as deleted.
-            if (twab_delSameText(body, e[1]) == 1) return YES;
+            if (![e[2] boolValue] && twab_delSameText(body, e[1]) == 1) return YES;
             if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
         }
         if (diag && !nameHit) os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: line without number, other name");
