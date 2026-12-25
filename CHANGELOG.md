@@ -5,7 +5,7 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
-## Next version
+## v0.1.40 — December 25, 2026
 
 **Keep Deleted Messages fixes.**
 - Deleting one message no longer marks another message from the same person
