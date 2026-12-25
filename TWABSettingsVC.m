@@ -461,7 +461,7 @@ static NSString *twab_launchText(const char *english) {
             // + "Add proxy" row) + status + whitelist
             return self.customProxyEnabled ? (3 + (NSInteger)self.proxies.count + 2) : 4;
         case 2: return [self chatRowCount];
-        case 3: return 7;  // launch, watch-limit, stream rewind, quality, cellular quality, fix age gate, Past Broadcasts (sub-screen)
+        case 3: return 8;  // launch, watch-limit, stream rewind, quality, cellular quality, fix age gate, Past Broadcasts (sub-screen), hide Now Playing
         case 4:
         case 5:
         case 6:
@@ -524,7 +524,7 @@ static NSString *twab_launchText(const char *english) {
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
-            return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1], @"title": none}];
+            return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1, @7], @"title": none}];
         case TWABPageGeneral:
             return @[@{@"s": @3, @"rows": @[@0, @5], @"title": none}];
         case TWABPageDeclutter:
@@ -842,6 +842,13 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                         subtitle:LOC(@"settings.pastvods.desc",
                                                      @"Unmute muted music, watch sub-only VODs, and recover unlisted and deleted ones.")
                                      destructive:NO disclosure:YES identifier:@"PastVODsCell"];
+            if (indexPath.row == 7)
+                return [self switchCellWithTitle:LOC(@"settings.nowplaying.title", @"Hide Stream in Dynamic Island")
+                                        subtitle:LOC(@"settings.nowplaying.desc",
+                                                     @"Keep the stream out of the Dynamic Island while it plays in the background. The lock screen and Control Center player stays, without the title or picture, so pause still works.")
+                                             on:[tweakDefaults boolForKey:TWABKeyHideNowPlaying]
+                                         action:@selector(hideNowPlayingSwitchChanged:)
+                                     identifier:@"HideNowPlayingSwitch"];
             if (indexPath.row == 2)
                 return [self switchCellWithTitle:LOC(@"settings.streamrewind.title", @"Stream Rewind (Experimental)")
                                         subtitle:LOC(@"settings.streamrewind.desc2",
@@ -2147,6 +2154,12 @@ static NSString *twab_storageTitle(NSInteger mb) {
     }
 }
 
+- (void)hideNowPlayingSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyHideNowPlaying];
+    extern void twab_nowPlayingSettingChanged(void);
+    twab_nowPlayingSettingChanged();
+}
+
 - (void)fullReplySwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyFullReplyText];
 }
@@ -2500,7 +2513,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyFullReplyText, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyFullReplyText, TWABKeyHideNowPlaying, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner, TWABKeyHideChatModeBar,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

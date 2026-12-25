@@ -7,14 +7,21 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
-**Keep Deleted Messages: deleting one message no longer marks another.** When
-a message was deleted, an earlier message from the same person (often one that
-was just emotes) could get marked as deleted too, and stay marked after
-reopening chat. Now only the deleted message is marked. As a moderator, with
-the Crossed Out style, deleted messages are now faded too, so messages that are
-only emotes show as deleted as well.
-With 7TV/BTTV/FFZ emotes turned off, messages already in chat when it opened
-weren't always recognised when deleted; now they are.
+**Keep Deleted Messages fixes.**
+- Deleting one message no longer marks another message from the same person
+  as deleted (it happened most with messages that were only emotes, and stayed
+  after reopening chat).
+- As a moderator with the Crossed Out style, deleted messages are faded as
+  well as crossed out, so messages that are only emotes show as deleted too.
+- With 7TV/BTTV/FFZ emotes turned off, messages already in chat when it opened
+  are now recognised when they're deleted.
+- After deleting your own message as a moderator, sending the same text or
+  emote again no longer shows the new one as deleted.
+
+**Hide Stream in Dynamic Island** (Playback settings, off by default). Keeps
+the stream out of the Dynamic Island while it plays in the background. The
+lock screen and Control Center player stays, without the title or picture, so
+pause still works.
 
 **Show Full Reply Text** (Chat settings, off by default). The "Replying to
 @name: message" line above a reply shows the whole message, not just its first

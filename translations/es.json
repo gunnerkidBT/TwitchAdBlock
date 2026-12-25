@@ -91,6 +91,8 @@
  "settings.launch.title": "Pantalla de inicio",
  "settings.mentions.desc": "Muestra con un resaltado verde los mensajes que te responden o te @mencionan.",
  "settings.mentions.title": "Resaltar respuestas y menciones",
+ "settings.nowplaying.desc": "Mantiene el stream fuera de la Dynamic Island mientras se reproduce en segundo plano. El reproductor de la pantalla de bloqueo y del Centro de control sigue ahí, sin título ni imagen, así que pausar sigue funcionando.",
+ "settings.nowplaying.title": "Ocultar el stream en la Dynamic Island",
  "settings.ok": "Aceptar",
  "settings.page.adblock.desc": "Bloquea anuncios y rastreo, y envía los streams a través de un proxy.",
  "settings.page.chat.desc": "Emoticonos de 7TV, BetterTTV y FrankerFaceZ, tamaños del chat, mensajes eliminados y puntos extra.",

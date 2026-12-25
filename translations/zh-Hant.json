@@ -91,6 +91,8 @@
  "settings.launch.title": "啟動畫面",
  "settings.mentions.desc": "以綠色醒目標示回覆你或 @提及你的訊息。",
  "settings.mentions.title": "醒目標示回覆與提及",
+ "settings.nowplaying.desc": "直播在背景播放時，不在動態島顯示。鎖定畫面和控制中心的播放器仍會保留，但沒有標題和圖片，暫停仍可使用。",
+ "settings.nowplaying.title": "在動態島隱藏直播",
  "settings.ok": "確定",
  "settings.page.adblock.desc": "阻擋廣告和追蹤，並透過代理伺服器播放實況。",
  "settings.page.chat.desc": "7TV、BetterTTV 和 FrankerFaceZ 表情符號、聊天室大小、已刪除的訊息和額外點數。",
