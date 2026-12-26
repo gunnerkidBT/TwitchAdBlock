@@ -2377,7 +2377,7 @@ static NSString *twab_rewriteIRCFrame(NSString *s, const char *path) {
                                [twab_extractTag(tags, @"mod") isEqualToString:@"1"], [badges containsString:@"broadcaster/"]);
         }
         // Your login: the server's welcome, or your name in GLOBALUSERSTATE.
-        if (!message && highlight) {
+        if (!message && (highlight || keepDeleted)) {
             extern void twab_mentionMyLogin(NSString *login);
             NSRange welcome = [line rangeOfString:@" 001 "];
             if ([line hasPrefix:@":tmi.twitch.tv 001 "] && welcome.location != NSNotFound)

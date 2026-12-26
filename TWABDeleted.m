@@ -350,8 +350,10 @@ BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString
             // the line Twitch redraws itself for moderators (it drops the
             // number). Where Twitch marks deleted lines itself, only its marked
             // line counts: the same text sent again isn't deleted.
-            BOOL twitchMarks = twab_delTwitchMarks(channel, room);
-            NSArray *entry = text.length ? @[login, text, @(twitchMarks)] : nil;
+            // Your own: the same text sent again would match too, and Twitch
+            // keeps your deleted line with its own note under it.
+            BOOL onlyMarked = twab_delTwitchMarks(channel, room) || [login isEqualToString:twab_myLogin];
+            NSArray *entry = text.length ? @[login, text, @(onlyMarked)] : nil;
             if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
             if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
             NSUInteger objs = [text componentsSeparatedByString:@"\uFFFC"].count - 1;
@@ -407,6 +409,12 @@ NSUInteger twab_deletedTestMarkLast(NSUInteger count) {
 // Does a drawn line (emotes are U+FFFC in it) show this text?
 // 0: no; 1: same text; 2: only emotes, as many as the text has words.
 static int twab_delSameText(NSString *drawn, NSString *text) {
+    // Twitch adds an invisible tag character to a message sent twice in a row.
+    static NSRegularExpression *tags;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ tags = [NSRegularExpression regularExpressionWithPattern:@"[\\x{E0000}-\\x{E007F}]" options:0 error:nil]; });
+    drawn = [tags stringByReplacingMatchesInString:drawn options:0 range:NSMakeRange(0, drawn.length) withTemplate:@""];
+    text = [tags stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
     NSMutableString *clean = [NSMutableString string];
     for (NSUInteger i = 0; i < drawn.length; i++) {
         unichar c = [drawn characterAtIndex:i];
