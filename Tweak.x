@@ -3089,7 +3089,7 @@ static NSAttributedString *twab_joinZeroWidthAttachments(NSAttributedString *s, 
 extern NSAttributedString *twab_cosmeticsApply(NSAttributedString *s);  // TWABCosmetics.m
 extern void twab_cosmeticsAfterDraw(NSLayoutManager *lm, NSRange glyphs, CGPoint origin);
 // Keep Deleted Messages' red highlight (TWABDeleted.m)
-extern void twab_deletedDrawStart(void);
+extern void twab_deletedDrawStart(UIView *textView);
 extern void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin);
 extern void twab_deletedDrawEnd(UIView *textView);
 extern void twab_deletedLayout(UIView *para);
@@ -3105,7 +3105,7 @@ extern void twab_deletedClear(UIView *para);
 
 %hook RCTParagraphTextView
 - (void)drawRect:(CGRect)rect {
-  twab_deletedDrawStart();
+  twab_deletedDrawStart((UIView *)self);
   %orig;
   twab_deletedDrawEnd((UIView *)self);
 }

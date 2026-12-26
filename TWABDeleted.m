@@ -36,6 +36,9 @@ static NSObject *twab_delLock(void) {
 static NSMutableDictionary<NSString *, NSNumber *> *twab_delNumbers;    // message id -> number
 static NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *twab_delInfo;  // number -> [id, login, room id]
 static NSMutableIndexSet *twab_delMarked;                                // numbers of deleted messages
+// [login, text] of your own deleted messages you sent again: the same text,
+// so the lines can't be told apart; only a line Twitch marks counts.
+static NSMutableSet<NSArray *> *twab_delResent;
 static int twab_delDiagLeft;  // lines still to describe in the log after a deletion
 static NSMutableArray<NSArray<NSString *> *> *twab_delByText;           // [login, text], for lines without a number
 static NSUInteger twab_delNext = 1;
@@ -350,10 +353,9 @@ BOOL twab_deletedNote(NSString *msgId, NSString *login, NSString *text, NSString
             // the line Twitch redraws itself for moderators (it drops the
             // number). Where Twitch marks deleted lines itself, only its marked
             // line counts: the same text sent again isn't deleted.
-            // Your own: the same text sent again would match too, and Twitch
-            // keeps your deleted line with its own note under it.
-            BOOL onlyMarked = twab_delTwitchMarks(channel, room) || [login isEqualToString:twab_myLogin];
+            BOOL onlyMarked = twab_delTwitchMarks(channel, room);
             NSArray *entry = text.length ? @[login, text, @(onlyMarked)] : nil;
+            if (entry) [twab_delResent removeObject:@[login, text]];
             if (entry && ![twab_delByText containsObject:entry]) [twab_delByText addObject:entry];
             if (twab_delByText.count > 100) [twab_delByText removeObjectAtIndex:0];
             NSUInteger objs = [text componentsSeparatedByString:@"\uFFFC"].count - 1;
@@ -510,7 +512,7 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
             }
             // A line of only emotes matches any line from that person with as
             // many emotes: only Twitch's own marked line is taken as deleted.
-            if (![e[2] boolValue] && twab_delSameText(body, e[1]) == 1) return YES;
+            if (![e[2] boolValue] && ![twab_delResent containsObject:@[e[0], e[1]]] && twab_delSameText(body, e[1]) == 1) return YES;
             if (before && twab_delSameText(before, e[1])) { twab_delByTwitch = YES; return YES; }
         }
         if (diag && !nameHit) os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] check: line without number, other name");
@@ -523,7 +525,12 @@ static BOOL twab_delIsDeleted(NSTextStorage *ts) {
 static char twab_delLayerKey, twab_delFadedKey;
 static BOOL twab_delDrawing, twab_delHit, twab_delMineHit;
 
-void twab_deletedDrawStart(void) { twab_delDrawing = YES; twab_delHit = NO; twab_delMineHit = NO; }
+static char twab_delKeepKey;  // a line marked deleted before you sent its text again
+static BOOL twab_delKeepHit;
+void twab_deletedDrawStart(UIView *textView) {
+    twab_delDrawing = YES; twab_delHit = NO; twab_delMineHit = NO;
+    twab_delKeepHit = textView.superview && objc_getAssociatedObject(textView.superview, &twab_delKeepKey) != nil;
+}
 
 static BOOL twab_delIsMine(NSTextStorage *ts) {
     if (![tweakDefaults boolForKey:TWABKeyHighlightMentions]) return NO;
@@ -581,6 +588,7 @@ static void twab_delStrike(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) 
 void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
     TWAB_PERF("deletedDrawText");
     if (!twab_delDrawing || !NSThread.isMainThread) return;
+    if (!twab_delHit && twab_delKeepHit) { twab_delHit = YES; twab_delByTwitch = NO; twab_delByName = YES; }
     if (!twab_delHit) twab_delHit = twab_delIsDeleted(lm.textStorage);
     if (!twab_delHit && !twab_delMineHit) twab_delMineHit = twab_delIsMine(lm.textStorage);
     if (twab_delHit && !twab_delByTwitch && twab_delStrikeStyle()) twab_delStrike(lm, glyphs, origin);
@@ -616,6 +624,7 @@ static void twab_delRemoveRed(UIView *para) {
 }
 
 void twab_deletedClear(UIView *para) {
+    objc_setAssociatedObject(para, &twab_delKeepKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     twab_delRemoveRed(para);
     twab_delSetFaded(para, NO);
 }
@@ -669,4 +678,43 @@ void twab_deletedDrawEnd(UIView *textView) {
     layer.sublayers.firstObject.backgroundColor = color.CGColor;
     [CATransaction commit];
     twab_delPlace(para, layer);
+}
+
+// From the chat send hook (Emotes.x): your message went out.
+void twab_deletedOwnSent(NSString *text) {
+    if (![tweakDefaults boolForKey:TWABKeyKeepDeletedMessages]) return;
+    BOOL logged = NO;
+    @synchronized (twab_delLock()) {
+        NSString *me = twab_myLogin;
+        if (!me.length || !twab_delByText.count) return;
+        for (NSArray *e in twab_delByText) {
+            if (![e[0] isEqualToString:me] || twab_delSameText(text, e[1]) != 1) continue;
+            if (!twab_delResent) twab_delResent = [NSMutableSet set];
+            [twab_delResent addObject:@[e[0], e[1]]];
+            logged = YES;
+        }
+    }
+    if (!logged) return;
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] you sent a deleted message's text again: the lines marked now stay marked, new ones aren't");
+    // The lines marked now keep it while on screen (until their view is reused).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class para = NSClassFromString(@"RCTParagraphComponentView");
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:w];
+                while (queue.count) {
+                    UIView *v = queue.lastObject;
+                    [queue removeLastObject];
+                    CALayer *red = para && [v isKindOfClass:para] ? objc_getAssociatedObject(v, &twab_delLayerKey) : nil;
+                    CGFloat r = 0, g = 0;
+                    if (red.backgroundColor) [[UIColor colorWithCGColor:red.backgroundColor] getRed:&r green:&g blue:NULL alpha:NULL];
+                    if (para && [v isKindOfClass:para] && (objc_getAssociatedObject(v, &twab_delFadedKey) || r > g))  // not a green mention
+                        objc_setAssociatedObject(v, &twab_delKeepKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [queue addObjectsFromArray:v.subviews];
+                }
+            }
+        }
+        twab_delRedraw();
+    });
 }

@@ -1486,9 +1486,10 @@ NSURLRequest *twab_widenVideoListRequest(NSURLRequest *request);
         }
     }
 
+    // Your sent message (emote widths; Keep Deleted Messages).
+    twab_noteSentChatRequest(request);
     // Emote URL rewrite (jtvnw.net emoticons -> 7TV/BTTV/FFZ CDNs).
     if (emotesOn) {
-        twab_noteSentChatRequest(request);
         NSURL *real = twab_rewriteEmoteURLForSession(request.URL, (NSURLSession *)self);
         NSURL *local = real ? twab_emoteLocalFileURL(real) : nil;
         if (local) {
@@ -2752,6 +2753,8 @@ static void twab_noteDraftText(NSString *text) {
 }
 
 static void twab_noteSentText(NSString *text) {
+    extern void twab_deletedOwnSent(NSString *text);
+    if (text.length) twab_deletedOwnSent(text);
     if (![tweakDefaults boolForKey:TWABKeyEmotesEnabled] || !text.length) return;
     NSArray<NSString *> *words = [text componentsSeparatedByString:@" "];
     NSMutableArray<NSNumber *> *ratios = [NSMutableArray arrayWithCapacity:words.count];
