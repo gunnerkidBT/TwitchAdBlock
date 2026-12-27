@@ -23,6 +23,9 @@ RyukSign. The Dynamic Island on those installs now works like the App Store
 app too: it shows the stream in audio only mode, but not while video plays.
 Thanks to YTMACE for the fix.
 
+**Fixed: a "Replying to" pop-up when tapping the stream.** It could open on any
+tap after watching a chat with replies in landscape or on iPad.
+
 ## v0.1.40 — December 25, 2026
 
 **Keep Deleted Messages fixes.**

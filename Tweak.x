@@ -3520,6 +3520,8 @@ static void twab_rehideTrayButton(UIView *view) {
 }
 - (void)prepareForRecycle {
   twab_restoreDecluttered((UIView *)self);
+  extern void twab_replyPillRecycled(UIView *view);
+  twab_replyPillRecycled((UIView *)self);
   if (objc_getAssociatedObject(self, &twab_unclippedKey)) {
     objc_setAssociatedObject(self, &twab_unclippedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((UIView *)self).clipsToBounds = YES;

@@ -113,6 +113,7 @@ static UIViewController *twab_replyTopVC(UIView *from) {
 - (void)tapped:(UITapGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateEnded) return;
     UIView *pill = g.view;
+    if (![pill.accessibilityIdentifier isEqualToString:@"chat-reply-inline-pill-capsule"]) return;
     UIView *line = twab_replyLineFor(pill);
     NSString *msgId = twab_deletedMessageIdIn(line.accessibilityLabel);
     NSArray<NSString *> *entry = nil;
@@ -153,6 +154,17 @@ void twab_replyPillLaidOut(UIView *pill) {
     objc_setAssociatedObject(pill, &twab_replyTapKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     static int logs;
     if (logs++ < 1) os_log(OS_LOG_DEFAULT, "[TWAB-Reply] reply tags can be tapped");
+}
+
+// React Native reuses views: a tag's view came back as the player's overlay with
+// the tap still on it, and every tap on the stream opened the pop-up (issue #45).
+void twab_replyPillRecycled(UIView *view) {
+    UITapGestureRecognizer *tap = objc_getAssociatedObject(view, &twab_replyTapKey);
+    if (!tap) return;
+    [view removeGestureRecognizer:tap];
+    objc_setAssociatedObject(view, &twab_replyTapKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static int logs;
+    if (logs++ < 3) os_log(OS_LOG_DEFAULT, "[TWAB-Reply] a reply tag's view is reused: its tap is taken off");
 }
 
 // ─── Show Full Reply Text ───────────────────────────────────────────────────
