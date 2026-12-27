@@ -19,7 +19,9 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 **Tapping the lock screen player opens Twitch** on installs where it did
 nothing or only made the player bigger, such as ones signed with Feather or
-RyukSign. The same goes for the Dynamic Island. Thanks to YTMACE for the fix.
+RyukSign. The Dynamic Island on those installs now works like the App Store
+app too: it shows the stream in audio only mode, but not while video plays.
+Thanks to YTMACE for the fix.
 
 ## v0.1.40 — December 25, 2026
 
