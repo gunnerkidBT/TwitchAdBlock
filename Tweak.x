@@ -2057,6 +2057,14 @@ static char twab_declutterHiddenKey;
 static BOOL twab_shouldHideTestID(NSString *testID) {
   if ([testID isEqualToString:@"subscribe-button"] || [testID isEqualToString:@"gift-button"])
     return [tweakDefaults boolForKey:TWABKeyHideSubscribe];
+  // Landscape and iPad, chat beside the video: Twitch's test
+  // ultralight_colchat_sub_button puts these over the video or next to "CHAT"
+  // (issue #46). Follow, in the same rows, stays.
+  if ([testID hasPrefix:@"column-chat-overlay-"] || [testID hasPrefix:@"column-chat-header-"]) {
+    if ([testID hasSuffix:@"-subscribe"] || [testID hasSuffix:@"-gift"] || [testID hasSuffix:@"-upgrade"])
+      return [tweakDefaults boolForKey:TWABKeyHideSubscribe];
+    return NO;
+  }
   if ([testID isEqualToString:@"chat-tray-button-bits"])
     return [tweakDefaults boolForKey:TWABKeyHideBits];
   if ([testID isEqualToString:@"collaboration-cohost-button"])  // "Live and Sharing Chat With"

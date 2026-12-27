@@ -26,6 +26,10 @@ Thanks to YTMACE for the fix.
 **Fixed: a "Replying to" pop-up when tapping the stream.** It could open on any
 tap after watching a chat with replies in landscape or on iPad.
 
+**Hide Subscribe Buttons covers landscape and iPad too.** Twitch is trying out
+Gift and Subscribe buttons over the video or at the top of chat there; the
+setting now hides those as well.
+
 **Hide Stream in Dynamic Island is removed.** It's no longer needed for video,
 which now stays out of the Dynamic Island by itself.
 
