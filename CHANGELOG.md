@@ -17,6 +17,10 @@ actually *does for you*, in normal words. Newest changes are at the top.
 - Sending the same text again no longer changes how the deleted one looks.
 - A faded message stays faded after you press and hold it.
 
+**Tapping the lock screen player opens Twitch** on installs where it did
+nothing or only made the player bigger, such as ones signed with Feather or
+RyukSign. The same goes for the Dynamic Island. Thanks to YTMACE for the fix.
+
 ## v0.1.40 — December 25, 2026
 
 **Keep Deleted Messages fixes.**
