@@ -91,8 +91,6 @@
  "settings.launch.title": "시작 화면",
  "settings.mentions.desc": "나에게 답장하거나 나를 @멘션한 메시지를 초록색으로 강조합니다.",
  "settings.mentions.title": "답장·멘션 강조",
- "settings.nowplaying.desc": "스트림이 백그라운드에서 재생될 때 다이내믹 아일랜드에 표시하지 않습니다. 잠금 화면과 제어 센터의 플레이어는 제목과 이미지 없이 남아 있어 일시정지는 계속 됩니다.",
- "settings.nowplaying.title": "다이내믹 아일랜드에서 스트림 숨기기",
  "settings.ok": "확인",
  "settings.page.adblock.desc": "광고와 추적을 차단하고, 스트림을 프록시로 연결합니다.",
  "settings.page.chat.desc": "7TV, BetterTTV, FrankerFaceZ 이모티콘, 채팅 크기, 삭제된 메시지, 보너스 포인트.",
