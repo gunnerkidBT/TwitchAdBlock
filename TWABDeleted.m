@@ -7,7 +7,8 @@
 // line is coloured whenever its text is drawn. Nothing is kept per view, so a
 // view reused for another message while scrolling starts clean.
 // Your own messages are drawn from what you typed and carry no number: those
-// are matched by name and text.
+// are found by Twitch's own marking where you're a moderator or the streamer
+// (twab_deletedSetting turns it on), or else by name and text.
 // Highlight Replies and Mentions uses the same numbers: replies to you and
 // @mentions of you get a green highlight instead.
 #import "TWABPerf.h"
@@ -292,17 +293,27 @@ void twab_delRedraw(void) {
     });
 }
 
-// From the app's ChatUISettings request (GraphQL).
-void twab_deletedSetting(id data) {
+// From the app's ChatUISettings request (GraphQL). Twitch marks the deleted
+// line itself, by message id, on "Detailed": its default as a moderator, but
+// not in your own channel ("Brief"). Keep Deleted Messages gives the app
+// "Detailed", so your own lines are marked there too, also among copies of the
+// same text or with only emotes. Nothing is changed on the account.
+BOOL twab_deletedSetting(id data) {
     NSDictionary *user = [data isKindOfClass:NSDictionary.class] ? data[@"currentUser"] : nil;
-    NSDictionary *ui = [user isKindOfClass:NSDictionary.class] ? user[@"chatUISettings"] : nil;
-    if (![ui isKindOfClass:NSDictionary.class]) return;
-    id v = ui[@"deletedMessageDisplaySetting"];
-    @synchronized (twab_delLock()) {
-        twab_delSetting = [v isKindOfClass:NSString.class] ? [v copy] : @"";
+    NSMutableDictionary *ui = [user isKindOfClass:NSDictionary.class] ? user[@"chatUISettings"] : nil;
+    if (![ui isKindOfClass:NSDictionary.class]) {
+        os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Twitch's deleted messages setting: no chat settings in the answer");
+        return NO;
     }
-    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Twitch's deleted messages setting: %{public}@",
-           [v isKindOfClass:NSString.class] ? v : @"not picked");
+    id v = ui[@"deletedMessageDisplaySetting"];
+    NSString *was = [v isKindOfClass:NSString.class] ? v : @"";
+    BOOL edit = [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] && [ui isKindOfClass:NSMutableDictionary.class] &&
+                ![was isEqualToString:@"DETAILED"];
+    if (edit) ui[@"deletedMessageDisplaySetting"] = @"DETAILED";
+    @synchronized (twab_delLock()) { twab_delSetting = edit ? @"DETAILED" : [was copy]; }
+    os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] Twitch's deleted messages setting: %{public}@%{public}s",
+           was.length ? was : @"not picked", edit ? ", shown to the app as DETAILED" : "");
+    return edit;
 }
 
 // A chat opened: the app is back on the account's setting, so what was learned
@@ -526,10 +537,12 @@ static char twab_delLayerKey, twab_delFadedKey;
 static BOOL twab_delDrawing, twab_delHit, twab_delMineHit;
 
 static char twab_delKeepKey;  // a line marked deleted before you sent its text again
-static BOOL twab_delKeepHit;
+static NSString *twab_delKeepText, *twab_delHitText;
+static char twab_delTextKey;  // the marked line's text
 void twab_deletedDrawStart(UIView *textView) {
     twab_delDrawing = YES; twab_delHit = NO; twab_delMineHit = NO;
-    twab_delKeepHit = textView.superview && objc_getAssociatedObject(textView.superview, &twab_delKeepKey) != nil;
+    twab_delHitText = nil;
+    twab_delKeepText = textView.superview ? objc_getAssociatedObject(textView.superview, &twab_delKeepKey) : nil;
 }
 
 static BOOL twab_delIsMine(NSTextStorage *ts) {
@@ -588,8 +601,9 @@ static void twab_delStrike(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) 
 void twab_deletedDrawText(NSLayoutManager *lm, NSRange glyphs, CGPoint origin) {
     TWAB_PERF("deletedDrawText");
     if (!twab_delDrawing || !NSThread.isMainThread) return;
-    if (!twab_delHit && twab_delKeepHit) { twab_delHit = YES; twab_delByTwitch = NO; twab_delByName = YES; }
     if (!twab_delHit) twab_delHit = twab_delIsDeleted(lm.textStorage);
+    if (!twab_delHit && twab_delKeepText && [twab_delKeepText isEqualToString:lm.textStorage.string]) twab_delHit = YES;
+    if (twab_delHit) twab_delHitText = [lm.textStorage.string copy];
     if (!twab_delHit && !twab_delMineHit) twab_delMineHit = twab_delIsMine(lm.textStorage);
     if (twab_delHit && !twab_delByTwitch && twab_delStrikeStyle()) twab_delStrike(lm, glyphs, origin);
 }
@@ -608,12 +622,38 @@ static void twab_delPlace(UIView *para, CALayer *layer) {
     [CATransaction commit];
 }
 
+// The long-press menu sets the line's opacity back to full without drawing it
+// again: a faded line's layer is watched, and faded again.
+@interface TWABFadeGuard : NSObject
+@property (nonatomic, weak) UIView *para;
+@end
+@implementation TWABFadeGuard
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)layer change:(NSDictionary *)change context:(void *)context {
+    UIView *para = self.para;
+    if (!para || !NSThread.isMainThread || ((CALayer *)layer).opacity != 1 || !objc_getAssociatedObject(para, &twab_delFadedKey)) return;
+    static int logs;
+    if (logs < 5) { logs++; os_log(OS_LOG_DEFAULT, "[TWAB-Deleted] a faded line was set back to full: faded again"); }
+    para.alpha = 0.5;
+}
+@end
+
 static void twab_delSetFaded(UIView *para, BOOL faded) {
+    static char guardKey;
     BOOL was = objc_getAssociatedObject(para, &twab_delFadedKey) != nil;
     // Twitch sets the view's opacity again when it redraws a deleted line.
     if (was == faded && (!faded || para.alpha == 0.5)) return;
-    para.alpha = faded ? 0.5 : 1;
     objc_setAssociatedObject(para, &twab_delFadedKey, faded ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    TWABFadeGuard *guard = objc_getAssociatedObject(para.layer, &guardKey);
+    if (faded && !guard) {
+        guard = [TWABFadeGuard new];
+        guard.para = para;
+        [para.layer addObserver:guard forKeyPath:@"opacity" options:0 context:NULL];
+        objc_setAssociatedObject(para.layer, &guardKey, guard, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (!faded && guard) {
+        [para.layer removeObserver:guard forKeyPath:@"opacity"];
+        objc_setAssociatedObject(para.layer, &guardKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    para.alpha = faded ? 0.5 : 1;
 }
 
 static void twab_delRemoveRed(UIView *para) {
@@ -645,6 +685,7 @@ void twab_deletedDrawEnd(UIView *textView) {
     // Deleted wins over a reply or mention.
     BOOL deleted = twab_delHit;
     if (!deleted && !twab_delMineHit) { twab_deletedClear(para); return; }
+    objc_setAssociatedObject(para, &twab_delTextKey, deleted ? twab_delHitText : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     static int logs;
     if (deleted && logs < 10 && !objc_getAssociatedObject(para, &twab_delLayerKey) && !objc_getAssociatedObject(para, &twab_delFadedKey)) {
         logs++;
@@ -710,7 +751,7 @@ void twab_deletedOwnSent(NSString *text) {
                     CGFloat r = 0, g = 0;
                     if (red.backgroundColor) [[UIColor colorWithCGColor:red.backgroundColor] getRed:&r green:&g blue:NULL alpha:NULL];
                     if (para && [v isKindOfClass:para] && (objc_getAssociatedObject(v, &twab_delFadedKey) || r > g))  // not a green mention
-                        objc_setAssociatedObject(v, &twab_delKeepKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        objc_setAssociatedObject(v, &twab_delKeepKey, objc_getAssociatedObject(v, &twab_delTextKey), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     [queue addObjectsFromArray:v.subviews];
                 }
             }

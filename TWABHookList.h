@@ -162,6 +162,7 @@ static const char *const twab_gqlDeps[] = {
     "ChannelSkins",
     "ChatEmoteSets",
     "ChatHistory",
+    "ChatUISettings",
     "ClaimCommunityPoints",
     "CommunityChallengeGoals",
     "CurrentUser",

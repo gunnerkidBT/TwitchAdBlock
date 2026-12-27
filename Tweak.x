@@ -1727,6 +1727,10 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
                       [tweakDefaults boolForKey:TWABKeyEmotesEnabled]) &&
         twab_requestNamesOperation(orig, @"ChatHistory"))
       needHold = YES;
+    // Keep Deleted Messages: Twitch's own marking is turned on (twab_deletedSetting).
+    if (!needHold && [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] &&
+        twab_requestNamesOperation(orig, @"ChatUISettings"))
+      needHold = YES;
     // Profile page's "Try Ad-Free" (React Native since Twitch 32.2): every
     // request that loads the viewer's turboStatus.
     if (!needHold && [tweakDefaults boolForKey:TWABKeyHideAdFreeButton] &&

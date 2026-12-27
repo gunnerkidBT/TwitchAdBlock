@@ -790,8 +790,8 @@ static void twab_markTurboActive(id node, NSUInteger depth, BOOL *dirty) {
         // How Twitch shows deleted messages to moderators (Keep Deleted Messages).
         if ([op isKindOfClass:NSDictionary.class] &&
             [twab_responseOperationName(op, request, i) isEqualToString:@"ChatUISettings"]) {
-            extern void twab_deletedSetting(id data);
-            twab_deletedSetting(op[@"data"]);
+            extern BOOL twab_deletedSetting(id data);
+            if (twab_deletedSetting(op[@"data"])) dirty = YES;
         }
         // 7TV/BTTV/FFZ emotes in the chat history shown when chat opens.
         if ([op isKindOfClass:NSMutableDictionary.class] &&

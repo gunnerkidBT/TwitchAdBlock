@@ -10,6 +10,13 @@ actually *does for you*, in normal words. Newest changes are at the top.
 **Korean.** TwitchMods settings show in Korean when Twitch is set to Korean
 (iOS Settings → Apps → Twitch → Language).
 
+**Keep Deleted Messages fixes.**
+- In your own channel, a message you delete is now marked by Twitch itself,
+  with "(Deleted by your name)" after it. Only that message is marked, even if you
+  sent the same text twice, and messages that are only emotes work too.
+- Sending the same text again no longer changes how the deleted one looks.
+- A faded message stays faded after you press and hold it.
+
 ## v0.1.40 — December 25, 2026
 
 **Keep Deleted Messages fixes.**
