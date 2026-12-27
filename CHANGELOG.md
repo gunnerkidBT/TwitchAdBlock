@@ -5,7 +5,7 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
-## Next version
+## v0.1.41 — December 27, 2026
 
 **Korean.** TwitchMods settings show in Korean when Twitch is set to Korean
 (iOS Settings → Apps → Twitch → Language).
