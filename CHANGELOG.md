@@ -23,6 +23,10 @@ RyukSign. The Dynamic Island on those installs now works like the App Store
 app too: it shows the stream in audio only mode, but not while video plays.
 Thanks to YTMACE for the fix.
 
+**Fixed: past broadcasts ignoring taps on iOS 27.3.1.** After turning the phone,
+tapping the video didn't bring up its buttons, so you couldn't go full screen,
+pause or skip.
+
 **Fixed: a "Replying to" pop-up when tapping the stream.** It could open on any
 tap after watching a chat with replies in landscape or on iPad.
 

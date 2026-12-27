@@ -16,6 +16,7 @@ static const TWABHookEntry twab_hookList[] = {
     {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "setOnChangeText:", '-', "", "Emotes.x"},
     {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "setValue:", '-', "", "Emotes.x"},
     {"SRWebSocket", "sendString:error:", '-', "", "Emotes.x"},
+    {"TWKeyboardManager", "keyboardWillShow:", '-', "", "KeyboardFix.x"},
     {"MPNowPlayingInfoCenter", "setNowPlayingInfo:", '-', "", "NowPlaying.x"},
     {"TwitchIVSPlayerView", "setOwnsMediaSession:", '-', "", "Quality.x"},
     {"TwitchIVSPlayerView", "didMoveToWindow", '-', "", "Quality.x"},
