@@ -21,7 +21,7 @@ def c_string(s):
 
 def main():
     english = {}
-    for path in sorted(glob.glob('*.m') + glob.glob('*.x')):
+    for path in sorted(glob.glob('src/*/*.m') + glob.glob('src/*/*.x')):
         src = open(path, encoding='utf-8', errors='replace').read()
         for key, text in LOC.findall(src):
             value = ''.join(re.findall(r'"((?:[^"\\]|\\.)*)"', text))
@@ -47,8 +47,9 @@ def main():
         table.append(f'    {{ "{lang}", {var} }},')
     out += ['static const struct { const char *lang; const TWABString *strings; } kStringTables[] = {', *table, '};', '']
     text = '\n'.join(out)
-    if not os.path.exists('TWABStringsTable.h') or open('TWABStringsTable.h', encoding='utf-8').read() != text:
-        open('TWABStringsTable.h', 'w', encoding='utf-8', newline='\n').write(text)
+    target = 'src/settings/TWABStringsTable.h'
+    if not os.path.exists(target) or open(target, encoding='utf-8').read() != text:
+        open(target, 'w', encoding='utf-8', newline='\n').write(text)
     print(f'gen_strings: {len(english)} texts, {len(table)} languages')
 
 

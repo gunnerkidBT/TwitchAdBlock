@@ -4,7 +4,7 @@
 
 <https://github.com/MXFia19/TwitchUnblock>
 
-The video server list in `VodRecovery.x` comes from this project, and the
+The video server list in `src/video/VodRecovery.x` comes from this project, and the
 Recover VODs approach is based on it.
 
 ```

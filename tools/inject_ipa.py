@@ -315,7 +315,7 @@ def patch_jsbundle(app_dir: str) -> None:
     with open(os.path.join(app_dir, "Info.plist"), "rb") as f:
         version = plistlib.load(f).get("CFBundleShortVersionString", "")
     here = os.path.dirname(os.path.abspath(__file__))
-    spec = next((p for p in (os.path.join(here, "jspatches", f"{version}.json"),
+    spec = next((p for p in (os.path.join(here, "..", "jspatches", f"{version}.json"),
                              os.path.join(here, "TwitchAdBlock", "jspatches", f"{version}.json"))
                  if os.path.exists(p)), None)
     if not spec or not os.path.exists(bundle):

@@ -118,7 +118,7 @@ def main(files):
     out += ['    "%s",' % g for g in sorted(gql)]
     out += ['};', 'static const unsigned twab_gqlDepCount = sizeof(twab_gqlDeps) / sizeof(twab_gqlDeps[0]);', '']
     new = '\n'.join(out)
-    target = 'TWABHookList.h'
+    target = 'src/core/TWABHookList.h'
     if not os.path.exists(target) or open(target, encoding='utf-8').read() != new:
         open(target, 'w', encoding='utf-8', newline='\n').write(new)
     print('gen_hooklist: %d hooks, %d GQL operations' % (len(hooks), len(gql)))

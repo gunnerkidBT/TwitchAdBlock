@@ -56,5 +56,5 @@ fi
 
 OUT="$REPO/TwitchMods-$VERSION${NO_PLUGINS:+-no-plugins}.ipa"
 echo "== Patching $(basename "$IPA")"
-python3 inject_ipa.py "$IPA" "$DYLIB" "$OUT" --mod-version "$VERSION" $NO_PLUGINS "${APPEX_ARGS[@]}"
+python3 tools/inject_ipa.py "$IPA" "$DYLIB" "$OUT" --mod-version "$VERSION" $NO_PLUGINS "${APPEX_ARGS[@]}"
 echo "Done: $OUT"

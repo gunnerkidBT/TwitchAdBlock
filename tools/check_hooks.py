@@ -16,7 +16,7 @@ Exit status 1 if a required hook is missing.
 import os, re, struct, sys, tempfile, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOOKLIST = os.path.join(HERE, '..', 'TWABHookList.h')
+HOOKLIST = os.path.join(HERE, '..', 'src', 'core', 'TWABHookList.h')
 
 # ─── Mach-O / ObjC metadata ──────────────────────────────────────────────────
 

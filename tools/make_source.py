@@ -7,7 +7,7 @@ minimum iOS, entitlements, privacy prompts, size) is read from the IPA itself,
 so the source can't drift from the file people install.
 
 Usage:
-    python3 make_source.py <release.ipa> --tag v30.7-0.1.14
+    python3 tools/make_source.py <release.ipa> --tag v30.7-0.1.14
                            [--heading "v0.1.14"] [--date 2026-10-24T12:00:00Z]
 
     <release.ipa>  The exact full IPA uploaded to the GitHub release (not the
@@ -37,7 +37,7 @@ import sys
 import zipfile
 
 REPO = "gunnerkidBT/TwitchAdBlock"
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the repo
 SOURCE_PATH = os.path.join(HERE, "apps.json")
 CHANGELOG_PATH = os.path.join(HERE, "CHANGELOG.md")
 RAW = f"https://raw.githubusercontent.com/{REPO}/master"

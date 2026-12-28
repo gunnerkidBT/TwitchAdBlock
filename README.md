@@ -161,7 +161,7 @@ because `dpkg-deb` rejects files on the Windows drive.
 4. Add the release to the source and commit `apps.json`:
 
    ```bash
-   python3 make_source.py tv.twitch-32.3-TwitchAdBlock-0.1.31.ipa --tag v32.3-0.1.31 --heading "v0.1.31"
+   python3 tools/make_source.py tv.twitch-32.3-TwitchAdBlock-0.1.31.ipa --tag v32.3-0.1.31 --heading "v0.1.31"
    ```
 
    The "What's New" text comes from the matching `## v0.1.31` section of
@@ -177,7 +177,7 @@ added, removed or swapped without a new release:
 1. Edit `proxies.local.txt` (not committed), one server per line:
    `Name | user:pass@host:port`, adding `| backup` for servers that should
    only be used when the others are down.
-2. Run `python make_proxies.py` (needs `pip install cryptography`). It
+2. Run `python tools/make_proxies.py` (needs `pip install cryptography`). It
    writes `proxies.json` and `Secrets.h` (the list built into the app). `--show` prints what's in `proxies.json`, and
    `--builtin` sends apps back to their built-in list.
 3. Commit and push `proxies.json`. Apps pick it up next time they open, or

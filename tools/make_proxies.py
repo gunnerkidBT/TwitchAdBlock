@@ -22,9 +22,9 @@ can only read lists made with the same key. Secrets.h is never committed
 either. Without it the app builds with no built-in servers (Custom Proxy only).
 
 Usage:
-    python make_proxies.py            # write proxies.json + Secrets.h from proxies.local.txt
-    python make_proxies.py --builtin  # proxies.json tells apps to use their built-in list
-    python make_proxies.py --show     # print what proxies.json contains
+    python tools/make_proxies.py            # write proxies.json + Secrets.h from proxies.local.txt
+    python tools/make_proxies.py --builtin  # proxies.json tells apps to use their built-in list
+    python tools/make_proxies.py --show     # print what proxies.json contains
 
 Needs: pip install cryptography
 """
@@ -43,11 +43,11 @@ try:
 except ImportError:
     sys.exit("Needs the cryptography package: pip install cryptography")
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent  # the repo
 LOCAL = HERE / "proxies.local.txt"
 KEYFILE = HERE / "proxies.key"
 OUT = HERE / "proxies.json"
-SECRETS = HERE / "Secrets.h"
+SECRETS = HERE / "src" / "ads" / "Secrets.h"
 
 ADDR = re.compile(r"^(?:[^:@\s]+:[^@\s]*@)?[A-Za-z0-9.\-]+:\d{1,5}$")
 
