@@ -144,13 +144,19 @@ static dispatch_semaphore_t twab_vodGate(void) {
 
 // Blocking GET (callers already run off the main thread). Returns body on 200,
 // nil otherwise. Retries once on a 5xx. *status gets the last HTTP status.
+extern NSString *const kTWABUnmuteMark;  // Unmute.x
 static NSData *twab_vodGet(NSURL *url, NSInteger *status) {
     __block NSData *out = nil;
     __block NSInteger code = 0;
+    // Past TWABUnmuteProtocol: its long retries are for the player. Here a quality
+    // that isn't there (Twitch can remove the source copy) used up the whole 6 s,
+    // and the player gave up before the next quality was tried.
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    [NSURLProtocol setProperty:@YES forKey:kTWABUnmuteMark inRequest:req];
     for (int attempt = 0; attempt < 3; attempt++) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_semaphore_wait(twab_vodGate(), DISPATCH_TIME_FOREVER);
-        [[twab_vodSession() dataTaskWithURL:url completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        [[twab_vodSession() dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
             code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
             if (code == 200) out = d;
             dispatch_semaphore_signal(done);

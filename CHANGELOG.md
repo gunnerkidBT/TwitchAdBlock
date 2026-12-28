@@ -13,6 +13,10 @@ you show their chat instead of the "You are banned from Chat" screen. You still
 can't send messages there. If you're banned or unbanned while watching, the chat
 switches over by itself.
 
+**Sub-only past broadcasts that wouldn't start.** Twitch no longer keeps the
+original-quality copy of some broadcasts. TwitchMods now goes straight to the next
+best quality, so those play too.
+
 ---
 
 ## v0.1.41 — December 27, 2026

@@ -39,7 +39,7 @@ static BOOL twab_vodRebuildOn(void) {
     return [tweakDefaults boolForKey:TWABKeySubOnlyVODs] || [tweakDefaults boolForKey:TWABKeyRecoverVODs];
 }
 
-static NSString *const kTWABUnmuteMark = @"twab-unmute";
+NSString *const kTWABUnmuteMark = @"twab-unmute";
 
 @interface TWABUnmuteProtocol : NSURLProtocol
 @property (nonatomic, strong) NSURLSessionDataTask *twabTask;
