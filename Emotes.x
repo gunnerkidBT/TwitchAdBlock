@@ -2176,10 +2176,17 @@ static BOOL twab_isPromoTrainEvent(NSString *pubsub) {
 // Filter Hermes PubSub notification frames that deliver community highlight
 // data (predictions, polls, hype trains) via WebSocket. Returns a replacement
 // frame to suppress the notification, or nil to pass the original through.
+extern BOOL twab_bannedChatModeration(NSString *pubsub);  // BannedChat.x
 static NSString *twab_filterHermesNotification(NSString *frame) {
     TWAB_PERF("filterHermesNotification");
     if (!frame.length || [frame characterAtIndex:0] != '{') return nil;
     if ([frame containsString:@"\"twab-grant-"]) return nil;  // ours, not Twitch's
+    if ([frame containsString:@"user_moderation_action"]) {
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[frame dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        NSDictionary *n = [j isKindOfClass:NSDictionary.class] ? j[@"notification"] : nil;
+        NSString *payload = [n isKindOfClass:NSDictionary.class] ? n[@"pubsub"] : nil;
+        if ([payload isKindOfClass:NSString.class] && twab_bannedChatModeration(payload)) return @"{\"type\":\"keepalive\"}";
+    }
     BOOL highlights = [tweakDefaults boolForKey:TWABKeyHideCommunityHighlights];
     BOOL leaderboard = [tweakDefaults boolForKey:TWABKeyHideLeaderboard];
     if (!highlights && !leaderboard) return nil;
@@ -2500,9 +2507,12 @@ static twab_recvHandler twab_wrapHandler(twab_recvHandler h) {
 // delegate implements it, else -webSocket:didReceiveMessage:. Each selector is
 // its own group, installed only when RCTWebSocketModule itself implements it —
 // adding a method it lacks would change which one SocketRocket calls.
+extern NSString *twab_bannedChatIncoming(id socket, NSString *frame);  // BannedChat.x
+
 %group RNWSString
 %hook RCTWebSocketModule
 - (void)webSocket:(id)webSocket didReceiveMessageWithString:(NSString *)string {
+    if ([string isKindOfClass:NSString.class]) string = twab_bannedChatIncoming(webSocket, string);
     if ([string isKindOfClass:NSString.class]) {
         NSString *filtered = twab_filterHermesNotification(string);
         if (filtered) { %orig(webSocket, filtered); return; }
@@ -2517,6 +2527,7 @@ static twab_recvHandler twab_wrapHandler(twab_recvHandler h) {
 %group RNWSAny
 %hook RCTWebSocketModule
 - (void)webSocket:(id)webSocket didReceiveMessage:(id)message {
+    if ([message isKindOfClass:NSString.class]) message = twab_bannedChatIncoming(webSocket, message);
     if ([message isKindOfClass:NSString.class]) {
         NSString *filtered = twab_filterHermesNotification(message);
         if (filtered) { %orig(webSocket, filtered); return; }

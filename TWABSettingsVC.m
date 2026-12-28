@@ -520,7 +520,7 @@ static NSString *twab_launchText(const char *english) {
             return @[@{@"s": @0, @"title": none}, @{@"s": @1}];
         case TWABPageChat:
             return @[@{@"s": @2, @"rows": @[@1, @9, @3, @5, @6, @7], @"title": LOC(@"settings.section.emotes", @"Emotes")},
-                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @15, @16, @8] : @[@4, @2, @15, @16, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
+                     @{@"s": @2, @"rows": [tweakDefaults boolForKey:TWABKeyKeepDeletedMessages] ? @[@4, @2, @14, @15, @16, @17, @8] : @[@4, @2, @15, @16, @17, @8], @"title": LOC(@"settings.section.messages", @"Messages")},
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
@@ -775,6 +775,13 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                          action:@selector(keepDeletedSwitchChanged:)
                                      identifier:@"KeepDeletedSwitch"];
             if (indexPath.row == 14) return [self deletedStyleCell];
+            if (indexPath.row == 17)
+                return [self switchCellWithTitle:LOC(@"settings.bannedchat.title", @"Show Chat When Banned")
+                                        subtitle:LOC(@"settings.bannedchat.desc",
+                                                     @"Read the chat of channels that banned you. You still can't send messages there.")
+                                             on:[tweakDefaults boolForKey:TWABKeyShowBannedChat]
+                                         action:@selector(showBannedChatSwitchChanged:)
+                                     identifier:@"ShowBannedChatSwitch"];
             if (indexPath.row == 16)
                 return [self switchCellWithTitle:LOC(@"settings.fullreply.title", @"Show Full Reply Text")
                                         subtitle:LOC(@"settings.fullreply.desc",
@@ -1938,9 +1945,9 @@ static BOOL twab_hasDeferredMenus(void) {
 // Rows 10-12: the viewer card's three timeout lengths (issue #38); 13: the
 // one-tap Timeout button (Mod View). 14: Deleted Message Style, shown while
 // Keep Deleted Messages is on. 15: Highlight Replies and Mentions. 16: Show
-// Full Reply Text.
+// Full Reply Text. 17: Show Chat When Banned.
 - (NSInteger)chatRowCount {
-    return 17;
+    return 18;
 }
 
 extern NSArray<NSNumber *> *twab_timeoutChoices(void);
@@ -2145,6 +2152,10 @@ static NSString *twab_storageTitle(NSInteger mb) {
     } else if (!sw.on && style) {
         [self.tableView deleteRowsAtIndexPaths:@[style] withRowAnimation:UITableViewRowAnimationFade];
     }
+}
+
+- (void)showBannedChatSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyShowBannedChat];
 }
 
 - (void)fullReplySwitchChanged:(UISwitch *)sw {
@@ -2500,7 +2511,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyEmotesEnabled, TWABKeyLaunchTab, TWABKeyLaunchSubTab,
               TWABKeyHideStories, TWABKeyDisableWatchLimit,
               TWABKeyHideAdFreeButton, TWABKeyHidePickerButton,
-              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyFullReplyText, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
+              TWABKeyKeepDeletedMessages, TWABKeyDeletedStyle, TWABKeyHighlightMentions, TWABKeyFullReplyText, TWABKeyShowBannedChat, TWABKeyRemoveChatDelay, TWABKeyPickerStillEmotes, TWABKey7TVCosmetics, TWABKeyTimeoutChoices, TWABKeyEmoteStorageMB,
               TWABKeyHideRecapsBar, TWABKeyHideCreateTab,
               TWABKeyHideLeaderboard, TWABKeyHideSubscribe, TWABKeyHideBits, TWABKeyHideSharedChatBanner, TWABKeyHideChatModeBar,
               TWABKeyHideChannelBar, TWABKeyHideExtensions,

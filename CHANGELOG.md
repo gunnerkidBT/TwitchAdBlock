@@ -5,6 +5,16 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
+## Next version
+
+**Read chat where you're banned.** New setting: Show Chat When Banned
+(TwitchMods settings → Chat → Messages, off by default). Channels that banned
+you show their chat instead of the "You are banned from Chat" screen. You still
+can't send messages there. If you're banned or unbanned while watching, the chat
+switches over by itself.
+
+---
+
 ## v0.1.41 — December 27, 2026
 
 **Korean.** TwitchMods settings show in Korean when Twitch is set to Korean

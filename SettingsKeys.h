@@ -57,6 +57,8 @@ extern NSString *const TWABKeyDeletedStyle;
 extern NSString *const TWABKeyHighlightMentions;
 // BOOL - the "Replying to @name: message" line over a reply isn't cut to one line.
 extern NSString *const TWABKeyFullReplyText;
+// BOOL - read chat as a guest in channels that banned you. Default NO.
+extern NSString *const TWABKeyShowBannedChat;
 extern NSString *const TWABKeyRemoveChatDelay;
 // BOOL - when YES, the Live page's "From channels you follow" bar of clips /
 // recaps (GraphQL op AnnouncementsRecapsBar) is emptied so it isn't shown.

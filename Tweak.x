@@ -1069,6 +1069,7 @@ static NSData *twab_fitEmoteImage(NSURL *url, NSData *data) {
 // Delegate path: emote images arrive in chunks; hold them until the task
 // completes, then deliver the (padded) whole image in one go.
 extern NSData *twab_injectChatEmoteSets(NSData *data, NSURLRequest *request);
+extern NSData *twab_bannedChatHideBan(NSData *data);  // BannedChat.x
 extern void twab_recoveryInjectVideos(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
 extern void twab_recoveryVideoByIdentifier(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
 extern void twab_recoveryVodToken(NSData *data, NSURLRequest *request, void (^done)(NSData *out));
@@ -1604,6 +1605,8 @@ static BOOL twab_completeHeldEmote(id delegate, NSURLSession *session, NSURLSess
     NSData *edited = [buf twab_dataHidingLeaderboardsForRequest:task.originalRequest];
     if (twab_requestNamesOperation(task.originalRequest, @"ChatEmoteSets"))
       edited = twab_injectChatEmoteSets(edited, task.originalRequest);
+    if (!task.error && twab_requestNamesOperation(task.originalRequest, @"CurrentUserStrikeStatus"))
+      edited = twab_bannedChatHideBan(edited);
     if (task.error && twab_isEmoteCardRequest(task.originalRequest))
       os_log(OS_LOG_DEFAULT, "[TWAB-EmoteCard] card query failed: %{public}@ %ld", task.error.domain, (long)task.error.code);
     if (!task.error && twab_isEmoteCardRequest(task.originalRequest))
@@ -1746,6 +1749,10 @@ static NSData *twab_filteredFeedData(id delegate, NSData *data, NSURLSessionData
          twab_requestNamesOperation(orig, @"VideosListVideos")))
       needHold = YES;  // Recover VODs: add the channel's hidden broadcasts (and the list log)
     if (!needHold && twab_isEmoteCardRequest(orig)) needHold = YES;
+    // Show Chat When Banned: the answer about your own ban (BannedChat.x).
+    if (!needHold && [tweakDefaults boolForKey:TWABKeyShowBannedChat] &&
+        twab_requestNamesOperation(orig, @"CurrentUserStrikeStatus"))
+      needHold = YES;
     // Issue #35: read the username change answer whole for its log line.
     if (!needHold && twab_requestNamesOperation(orig, @"ChangeUsername")) needHold = YES;
     // Bell menu workaround (see twab_isBellOperation): edited whole.

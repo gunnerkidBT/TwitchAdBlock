@@ -5,6 +5,10 @@ typedef struct { const char *cls; const char *sel; char kind; const char *mode; 
 static const TWABHookEntry twab_hookList[] = {
     {"UIViewController", "presentViewController:animated:completion:", '-', "", "AgeGateFix.x"},
     {"_TtC6Twitch13URLController", "blockNavigationForAgeAssurance", '-', "optional", "AgeGateFix.x"},
+    {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "didMoveToWindow", '-', "", "BannedChat.x"},
+    {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "layoutSubviews", '-', "", "BannedChat.x"},
+    {"RCTWebSocketModule", "webSocket:didCloseWithCode:reason:wasClean:", '-', "", "BannedChat.x"},
+    {"SRWebSocket", "sendString:error:", '-', "", "BannedChat.x"},
     {"_TtC6Twitch13ChatInputView", "layoutSubviews", '-', "", "EmotePicker.x"},
     {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "didMoveToWindow", '-', "", "EmotePicker.x"},
     {"_TtC21twitch_rn_emote_input20TwitchEmoteInputView", "layoutSubviews", '-', "", "EmotePicker.x"},
@@ -166,6 +170,7 @@ static const char *const twab_gqlDeps[] = {
     "ClaimCommunityPoints",
     "CommunityChallengeGoals",
     "CurrentUser",
+    "CurrentUserStrikeStatus",
     "DropChannelCampaignsProgress",
     "EmoteCard",
     "FollowUser",
