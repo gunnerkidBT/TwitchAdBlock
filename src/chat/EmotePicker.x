@@ -1130,7 +1130,7 @@ static BOOL twab_shownThumbsPending(void) {
     if (!_all.count) {
         _emptyLabel.text = [tweakDefaults boolForKey:TWABKeyEmotesEnabled]
             ? @"No 7TV, BTTV or FFZ emotes loaded yet.\nWait for chat to connect, then try again."
-            : @"3rd-Party Emotes are turned off in TwitchAdBlock settings.";
+            : @"3rd-Party Emotes are turned off in TwitchMods settings.";
     } else {
         _emptyLabel.text = sections.count ? nil : @"No emotes match your search.";
     }

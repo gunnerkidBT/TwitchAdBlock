@@ -1,16 +1,18 @@
-# TwitchAdBlock (Unofficial Fork)
+# TwitchMods
 
-> **This isn't my original project.** TwitchAdBlock was created by
-> [level3tjg](https://github.com/level3tjg/TwitchAdBlock) — all credit for the
-> original idea and work goes to them. This fork just keeps it working on newer
+**Formerly TwitchAdBlock.** Same mod, new name. This page and the update links
+keep the old address so existing installs go on getting updates.
+
+> **This isn't my original project.** It's an unofficial fork of TwitchAdBlock,
+> created by [level3tjg](https://github.com/level3tjg/TwitchAdBlock) — all credit
+> for the original idea and work goes to them. This fork keeps it working on newer
 > versions of Twitch and iOS, and adds a few extra options. Please **don't**
 > report issues with this fork to the original author.
 >
 > The changes here were made with the help of Claude (Anthropic AI); I'm not an
 > iOS developer.
 
-In the app, this shows up as **"TwitchMods"** — open it from the row in your
-account menu. Settings are split into pages (Ad Blocking, Chat, Playback,
+In the app, open it from the **TwitchMods** row in your account menu. Settings are split into pages (Ad Blocking, Chat, Playback,
 Past Broadcasts, Declutter and General), and every feature below has its own
 on/off switch.
 
@@ -72,7 +74,7 @@ https://raw.githubusercontent.com/gunnerkidBT/TwitchAdBlock/master/apps.json
 
 The source installs the full app. If you're on a free Apple ID and run out of
 App IDs, AltStore offers to remove the app extensions for you. You can also use
-the `-noplugins` IPA from Releases instead.
+the `-no-plugins` IPA from Releases instead.
 
 ### Or download the IPA
 
@@ -156,12 +158,13 @@ because `dpkg-deb` rejects files on the Windows drive.
 
    The IPAs get the mod version as their build number, so AltStore sees an
    update even when only the mod changed. Rename them to
-   `tv.twitch-<Twitch version>-TwitchAdBlock-<version>[-no-plugins].ipa`.
+   `TwitchMods-<version>-Twitch-<Twitch version>[-no-plugins].ipa`, and the debs
+   to `TwitchMods-<version>-Twitch-<Twitch version>-iphoneos-<arm|arm64>.deb`.
 3. Upload the IPAs and debs to a GitHub release tagged like `v32.3-0.1.31`.
 4. Add the release to the source and commit `apps.json`:
 
    ```bash
-   python3 tools/make_source.py tv.twitch-32.3-TwitchAdBlock-0.1.31.ipa --tag v32.3-0.1.31 --heading "v0.1.31"
+   python3 tools/make_source.py TwitchMods-0.1.31-Twitch-32.3.ipa --tag v32.3-0.1.31 --heading "v0.1.31"
    ```
 
    The "What's New" text comes from the matching `## v0.1.31` section of

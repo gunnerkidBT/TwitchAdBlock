@@ -17,6 +17,10 @@ switches over by itself.
 original-quality copy of some broadcasts. TwitchMods now goes straight to the next
 best quality, so those play too.
 
+**One name: TwitchMods.** The downloads and the jailbreak package used to be
+called TwitchAdBlock. They now match the name in the app. It's the same mod, it
+updates as usual, and your settings stay.
+
 ---
 
 ## v0.1.41 — December 27, 2026
