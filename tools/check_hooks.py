@@ -232,7 +232,7 @@ def has_method(classes, cls, sel, kind):
         c = sup
     return 'system'  # chain leaves the app (UIKit, NSObject…): can't prove it either way
 
-SYSTEM_PREFIXES = ('NS', '__NS', 'UI', 'AV', 'CA')
+SYSTEM_PREFIXES = ('NS', '__NS', 'UI', 'AV', 'CA', 'ASWeb', 'MPNowPlaying')
 
 # ─── Apple SDK: which selectors Apple's classes really declare ──────────────
 # A hooked method the app doesn't define could still come from a UIKit

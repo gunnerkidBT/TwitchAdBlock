@@ -2,7 +2,7 @@
 """Find the bytes to change in Twitch's main.jsbundle (Hermes bytecode) for a
 new Twitch version, and write jspatches/<version>.json for inject_ipa.py.
 
-    python3 tools/find_js_patches.py <Twitch decrypted .ipa> [--hermes-dec PATH]
+    python3 tools/find_js_patches.py <Twitch decrypted .ipa> [--hermes-dec PATH] [--dry-run]
 
 Needs hermes-dec (github.com/P1sec/hermes-dec), default ~/hd/hermes-dec.
 
@@ -16,6 +16,9 @@ Patches:
 import json, os, plistlib, sys, tempfile, zipfile
 
 args = sys.argv[1:]
+dry_run = '--dry-run' in args  # only say whether the places are found
+if dry_run:
+    args.remove('--dry-run')
 hd = os.path.expanduser('~/hd/hermes-dec')
 if '--hermes-dec' in args:
     i = args.index('--hermes-dec'); hd = args[i + 1]; del args[i:i + 2]
@@ -59,6 +62,8 @@ for fh in r.function_headers:
 
 if len(patches) != 1:
     sys.exit(f'landscape-reply-line: found {len(patches)} places, expected 1; check the decompile')
+if dry_run:
+    sys.exit(print(f'{version}: found ' + ', '.join(p['name'] for p in patches)))
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'jspatches', f'{version}.json')
 json.dump({'twitch': version, 'size': len(data), 'patches': patches}, open(out, 'w'), indent=2)
 print(f'{out}: {", ".join(p["name"] for p in patches)}')
