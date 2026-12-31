@@ -7,6 +7,13 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ## Next version
 
+**Watch on a TV or monitor.** New setting: Play on External Display (TwitchMods
+settings → Playback, off by default). Connect a screen with a cable, and the
+stream or past broadcast fills it while your phone keeps chat and the controls.
+You can browse Twitch, switch streams or turn your phone without changing what's
+on the big screen. If you open another app, iOS goes back to showing a copy of
+your phone there, and the video continues in a floating window.
+
 **Read chat where you're banned.** New setting: Show Chat When Banned
 (TwitchMods settings → Chat → Messages, off by default). Channels that banned
 you show their chat instead of the "You are banned from Chat" screen. You still

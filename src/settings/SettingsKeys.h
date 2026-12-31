@@ -121,6 +121,9 @@ extern NSString *const TWABKeyBlockTracking;
 // Jump to Live) on the live player, playing the stream's in-progress VOD.
 // Experimental (Twitch hasn't released it), default NO.
 extern NSString *const TWABKeyStreamRewind;
+// BOOL - Play on External Display: the stream fills a connected screen, the
+// phone keeps chat and the controls. Default NO.
+extern NSString *const TWABKeyExternalDisplay;
 // NSInteger - Default Quality: 0 = Twitch Default, TWABQualitySource = highest,
 // otherwise the number of lines (1080, 720, ...).
 extern NSString *const TWABKeyDefaultQuality;

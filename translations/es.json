@@ -210,5 +210,9 @@
  "settings.whitelist.many": "%lu canales",
  "settings.whitelist.none": "Ninguno",
  "settings.whitelist.one": "1 canal",
- "settings.whitelist.title": "Omitir el proxy en canales"
+ "settings.whitelist.title": "Omitir el proxy en canales",
+ "settings.external.title": "Reproducir en pantalla externa",
+ "settings.external.desc": "Con una TV o un monitor conectado, el directo llena esa pantalla y tu teléfono mantiene el chat y los controles.",
+ "external.hint": "Abre un directo en tu teléfono",
+ "external.cover": "Reproduciendo en la otra pantalla"
 }

@@ -210,5 +210,9 @@
  "settings.whitelist.many": "%lu 個頻道",
  "settings.whitelist.none": "無",
  "settings.whitelist.one": "1 個頻道",
- "settings.whitelist.title": "不使用代理伺服器的頻道"
+ "settings.whitelist.title": "不使用代理伺服器的頻道",
+ "settings.external.title": "在外接螢幕播放",
+ "settings.external.desc": "連接電視或顯示器時，實況會填滿該螢幕，手機則保留聊天室和控制按鈕。",
+ "external.hint": "請在手機上開啟實況",
+ "external.cover": "正在另一個螢幕上播放"
 }

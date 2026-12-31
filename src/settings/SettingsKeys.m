@@ -49,6 +49,7 @@ NSString *const TWABKeyChatTextScale             = @"TWChatTextScale";
 NSString *const TWABKeyPreferredProxy            = @"TWPreferredProxy";
 NSString *const TWABKeyBlockTracking             = @"TWBlockTracking";
 NSString *const TWABKeyStreamRewind              = @"TWStreamRewind";
+NSString *const TWABKeyExternalDisplay           = @"TWExternalDisplay";
 NSString *const TWABKeyDefaultQuality            = @"TWDefaultQuality";
 NSString *const TWABKeyDefaultQualityCellular    = @"TWDefaultQualityCellular";
 NSString *const TWABKeyFixAgeGate                = @"TWFixAgeGate";
