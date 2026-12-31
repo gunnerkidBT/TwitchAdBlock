@@ -17,6 +17,9 @@ switches over by itself.
 original-quality copy of some broadcasts. TwitchMods now goes straight to the next
 best quality, so those play too.
 
+**Easier to minimize past broadcasts.** The minimize button in the corner is very
+small. Taps right next to it now count too.
+
 **One name: TwitchMods.** The downloads and the jailbreak package used to be
 called TwitchAdBlock. They now match the name in the app. It's the same mod, it
 updates as usual, and your settings stay.
