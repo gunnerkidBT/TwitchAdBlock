@@ -2,6 +2,8 @@
 typedef struct { const char *key, *text; } TWABString;
 static const TWABString kStrings_es[] = {
     { "chat.banned.hint", "Estás baneado del chat" },
+    { "external.cover", "Reproduciendo en la otra pantalla" },
+    { "external.hint", "Abre un directo en tu teléfono" },
     { "reply.ok", "OK" },
     { "reply.title", "Respondiendo a @%@" },
     { "reply.titlenoname", "Respondiendo a" },
@@ -34,6 +36,8 @@ static const TWABString kStrings_es[] = {
     { "settings.emotesize.title", "Tamaño de los emoticonos" },
     { "settings.emotestorage.desc", "Espacio para las imágenes de emoticonos guardadas, para que los que ya has visto aparezcan al instante. Cuando se llena, se eliminan las más antiguas." },
     { "settings.emotestorage.title", "Almacenamiento de emoticonos" },
+    { "settings.external.desc", "Con una TV o un monitor conectado, el directo llena esa pantalla y tu teléfono mantiene el chat y los controles." },
+    { "settings.external.title", "Reproducir en pantalla externa" },
     { "settings.fixagegate.desc", "Supera la pantalla de verificación de edad de Twitch cuando no acepta el rango de edad que compartes y sigue apareciendo." },
     { "settings.fixagegate.title", "Arreglar la verificación de edad bloqueada" },
     { "settings.fullreply.desc", "Muestra todo el mensaje al que responde una respuesta, no solo su primera línea. Reinicia Twitch después de activarlo o desactivarlo." },
@@ -217,6 +221,8 @@ static const TWABString kStrings_es[] = {
 };
 static const TWABString kStrings_ko[] = {
     { "chat.banned.hint", "채팅에서 차단되었습니다" },
+    { "external.cover", "다른 화면에서 재생 중" },
+    { "external.hint", "휴대폰에서 방송을 열어 주세요" },
     { "reply.ok", "확인" },
     { "reply.title", "@%@ 님에게 답장" },
     { "reply.titlenoname", "답장 대상" },
@@ -249,6 +255,8 @@ static const TWABString kStrings_ko[] = {
     { "settings.emotesize.title", "이모티콘 크기" },
     { "settings.emotestorage.desc", "이모티콘 이미지를 저장해 두는 공간으로, 본 적 있는 이모티콘이 바로 나타납니다. 가득 차면 가장 오래된 것부터 지웁니다." },
     { "settings.emotestorage.title", "이모티콘 저장 공간" },
+    { "settings.external.desc", "TV나 모니터를 연결하면 방송이 그 화면을 가득 채우고, 휴대폰에는 채팅과 조작 버튼이 남습니다." },
+    { "settings.external.title", "외부 화면에서 재생" },
     { "settings.fixagegate.desc", "공유한 연령대를 받아들이지 않고 계속 나타나는 Twitch의 \"나이 인증\" 화면을 넘어갑니다." },
     { "settings.fixagegate.title", "멈춘 나이 인증 해결" },
     { "settings.fullreply.desc", "답장이 가리키는 메시지를 첫 줄만이 아니라 전부 보여줍니다. 켜거나 끈 뒤 Twitch를 다시 시작하세요." },
@@ -432,6 +440,8 @@ static const TWABString kStrings_ko[] = {
 };
 static const TWABString kStrings_zh_Hant[] = {
     { "chat.banned.hint", "你已被聊天室封鎖" },
+    { "external.cover", "正在另一個螢幕上播放" },
+    { "external.hint", "請在手機上開啟實況" },
     { "reply.ok", "確定" },
     { "reply.title", "回覆 @%@" },
     { "reply.titlenoname", "回覆" },
@@ -464,6 +474,8 @@ static const TWABString kStrings_zh_Hant[] = {
     { "settings.emotesize.title", "表情符號大小" },
     { "settings.emotestorage.desc", "用來儲存表情符號圖片的空間，讓看過的表情符號能立即顯示。空間用完時，會先移除最舊的圖片。" },
     { "settings.emotestorage.title", "表情符號儲存空間" },
+    { "settings.external.desc", "連接電視或顯示器時，實況會填滿該螢幕，手機則保留聊天室和控制按鈕。" },
+    { "settings.external.title", "在外接螢幕播放" },
     { "settings.fixagegate.desc", "當 Twitch 的年齡驗證畫面不接受您分享的年齡範圍並一再出現時，略過該畫面。" },
     { "settings.fixagegate.title", "修正卡住的年齡驗證" },
     { "settings.fullreply.desc", "顯示回覆所針對的完整訊息，而不只是第一行。開啟或關閉後請重新啟動 Twitch。" },
