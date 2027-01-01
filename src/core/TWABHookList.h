@@ -33,6 +33,8 @@ static const TWABHookEntry twab_hookList[] = {
     {"AVAudioSession", "setCategory:mode:options:error:", '-', "", "OtherAudio.x"},
     {"AVAudioSession", "setCategory:mode:routeSharingPolicy:options:error:", '-', "", "OtherAudio.x"},
     {"AVAudioSession", "setActive:withOptions:error:", '-', "", "OtherAudio.x"},
+    {"_TtC6Twitch30PictureInPictureViewController", "viewWillAppear:", '-', "", "OtherAudio.x"},
+    {"_TtC6Twitch30PictureInPictureViewController", "viewDidDisappear:", '-', "", "OtherAudio.x"},
     {"TwitchIVSPlayerView", "setOwnsMediaSession:", '-', "", "Quality.x"},
     {"TwitchIVSPlayerView", "didMoveToWindow", '-', "", "Quality.x"},
     {"TwitchIVSPlayerView", "setStreamUrl:", '-', "", "Quality.x"},

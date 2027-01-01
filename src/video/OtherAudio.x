@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <os/log.h>
 #import "SettingsKeys.h"
@@ -44,12 +45,18 @@ static BOOL twab_mixes(NSString *category) {
                             [category isEqualToString:AVAudioSessionCategorySoloAmbient]);
 }
 
+// Twitch's player, full size or minimized. After closing it on the Home tab
+// Twitch keeps its sound session for the previews and doesn't tell iOS anything,
+// so the music would stay turned down.
+static _Atomic BOOL twab_playerOpen;
+static __weak UIViewController *twab_player;
+
 // Without the option that pauses podcasts. Other apps are turned down only if the
-// slider says so, and only for a stream, not for previews. By how
+// slider says so, and only while a player is open, not for previews. By how
 // much: twab_setMusicLevel.
 static AVAudioSessionCategoryOptions twab_mixOptions(NSString *category, AVAudioSessionCategoryOptions options) {
     options &= ~(AVAudioSessionCategoryOptionDuckOthers | AVAudioSessionCategoryOptionInterruptSpokenAudioAndMixWithOthers);
-    if (twab_musicLowered() && [category isEqualToString:AVAudioSessionCategoryPlayback])
+    if (twab_musicLowered() && twab_playerOpen && [category isEqualToString:AVAudioSessionCategoryPlayback])
         options |= AVAudioSessionCategoryOptionDuckOthers;
     return options | AVAudioSessionCategoryOptionMixWithOthers;
 }
@@ -188,8 +195,34 @@ void twab_musicVolumeMoved(void) {
     if (!ok) ALOG("music level refused");
 }
 
+static void twab_playerIsOpen(BOOL open) {
+    if (twab_playerOpen == open) return;
+    twab_playerOpen = open;
+    ALOG("player %{public}s", open ? "opened" : "closed");
+    if (!twab_musicLowered()) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ twab_playWithOtherAudioChanged(); });
+}
+
+@interface _TtC6Twitch30PictureInPictureViewController : UIViewController
+@end
+
+%hook _TtC6Twitch30PictureInPictureViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    twab_player = self;
+    twab_playerIsOpen(YES);
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    // Still there under a full-screen page, or already replaced by the next one.
+    if (self.presentingViewController || (twab_player && twab_player != self)) return;
+    twab_playerIsOpen(NO);
+}
+%end
+
 %ctor {
     %init;
+    if (!objc_getClass("_TtC6Twitch30PictureInPictureViewController")) twab_playerOpen = YES;  // can't tell: as if always open
 #ifdef TWAB_TEST_SERVER
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
