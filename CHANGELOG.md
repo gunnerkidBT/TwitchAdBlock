@@ -15,6 +15,11 @@ on the big screen. If you open another app, iOS goes back to showing a copy of
 your phone there, and the video continues in a floating window. Made for iOS 27;
 it may not work on older versions.
 
+**Keep your music playing.** New setting: Play With Other Audio (TwitchMods
+settings → Playback, off by default). Spotify, Apple Music and podcasts keep
+playing while you watch. The lock screen controls then belong to the music app,
+and the phone's silent switch doesn't mute stream previews while it's on.
+
 **Read chat where you're banned.** New setting: Show Chat When Banned
 (TwitchMods settings → Chat → Messages, off by default). Channels that banned
 you show their chat instead of the "You are banned from Chat" screen. You still

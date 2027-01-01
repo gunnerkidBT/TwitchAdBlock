@@ -214,5 +214,7 @@
  "settings.external.title": "외부 화면에서 재생",
  "settings.external.desc": "TV나 모니터를 연결하면 방송이 그 화면을 가득 채우고, 휴대폰에는 채팅과 조작 버튼이 남습니다. iOS 27용으로 만들었으며, 이전 버전에서는 작동하지 않을 수 있습니다.",
  "external.hint": "휴대폰에서 방송을 열어 주세요",
- "external.cover": "다른 화면에서 재생 중"
+ "external.cover": "다른 화면에서 재생 중",
+ "settings.otheraudio.title": "다른 오디오와 함께 재생",
+ "settings.otheraudio.desc": "시청하는 동안 다른 앱의 음악과 팟캐스트가 계속 재생됩니다. 이때 잠금 화면 조작 버튼은 Twitch가 아니라 그 앱의 것이 됩니다."
 }

@@ -461,7 +461,7 @@ static NSString *twab_launchText(const char *english) {
             // + "Add proxy" row) + status + whitelist
             return self.customProxyEnabled ? (3 + (NSInteger)self.proxies.count + 2) : 4;
         case 2: return [self chatRowCount];
-        case 3: return 8;  // launch, watch-limit, stream rewind, quality, cellular quality, fix age gate, Past Broadcasts (sub-screen), external display
+        case 3: return 9;  // launch, watch-limit, stream rewind, quality, cellular quality, fix age gate, Past Broadcasts (sub-screen), external display, other audio
         case 4:
         case 5:
         case 6:
@@ -524,7 +524,7 @@ static NSString *twab_launchText(const char *english) {
                      @{@"s": @2, @"rows": @[@0], @"title": LOC(@"settings.section.points", @"Channel Points")},
                      @{@"s": @2, @"rows": @[@13, @10, @11, @12], @"title": LOC(@"settings.section.timeouts", @"Timeout Buttons")}];
         case TWABPagePlayback:
-            return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1, @7], @"title": none}];
+            return @[@{@"s": @3, @"rows": @[@3, @4, @2, @1, @8, @7], @"title": none}];
         case TWABPageGeneral:
             return @[@{@"s": @3, @"rows": @[@0, @5], @"title": none}];
         case TWABPageDeclutter:
@@ -863,6 +863,13 @@ static NSString *twab_categoryDesc(NSInteger row) {
                                              on:[tweakDefaults boolForKey:TWABKeyExternalDisplay]
                                          action:@selector(externalDisplaySwitchChanged:)
                                      identifier:@"ExternalDisplaySwitch"];
+            if (indexPath.row == 8)
+                return [self switchCellWithTitle:LOC(@"settings.otheraudio.title", @"Play With Other Audio")
+                                        subtitle:LOC(@"settings.otheraudio.desc",
+                                                     @"Music and podcasts from other apps keep playing while you watch. The lock screen controls then belong to that app, not Twitch.")
+                                             on:[tweakDefaults boolForKey:TWABKeyPlayWithOtherAudio]
+                                         action:@selector(playWithOtherAudioSwitchChanged:)
+                                     identifier:@"PlayWithOtherAudioSwitch"];
             return [self switchCellWithTitle:LOC(@"settings.watchlimit.title",
                                                  @"Keep Live Feed Playing")
                                     subtitle:LOC(@"settings.watchlimit.desc",
@@ -2190,6 +2197,12 @@ static NSString *twab_storageTitle(NSInteger mb) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyPickerStillEmotes];
 }
 
+- (void)playWithOtherAudioSwitchChanged:(UISwitch *)sw {
+    [tweakDefaults setBool:sw.on forKey:TWABKeyPlayWithOtherAudio];
+    extern void twab_playWithOtherAudioChanged(void);  // OtherAudio.x
+    twab_playWithOtherAudioChanged();
+}
+
 - (void)externalDisplaySwitchChanged:(UISwitch *)sw {
     [tweakDefaults setBool:sw.on forKey:TWABKeyExternalDisplay];
     extern void twab_externalDisplayChanged(void);  // ExternalDisplay.x
@@ -2538,7 +2551,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyChatTextScale,
               TWABKeyPreferredProxy,
               TWABKeyBlockTracking,
-              TWABKeyStreamRewind, TWABKeyExternalDisplay,
+              TWABKeyStreamRewind, TWABKeyExternalDisplay, TWABKeyPlayWithOtherAudio,
               TWABKeyDefaultQuality, TWABKeyDefaultQualityCellular, TWABKeyFixAgeGate,
               TWABKeySubOnlyVODs, TWABKeyUnmuteVODs, TWABKeyRecoverVODs ];
 }

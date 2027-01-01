@@ -214,5 +214,7 @@
  "settings.external.title": "在外接螢幕播放",
  "settings.external.desc": "連接電視或顯示器時，實況會填滿該螢幕，手機則保留聊天室和控制按鈕。此功能為 iOS 27 設計，在較舊的版本上可能無法運作。",
  "external.hint": "請在手機上開啟實況",
- "external.cover": "正在另一個螢幕上播放"
+ "external.cover": "正在另一個螢幕上播放",
+ "settings.otheraudio.title": "與其他音訊一起播放",
+ "settings.otheraudio.desc": "觀看時，其他 App 的音樂和 Podcast 會繼續播放。此時鎖定畫面的控制按鈕屬於該 App，而不是 Twitch。"
 }

@@ -214,5 +214,7 @@
  "settings.external.title": "Reproducir en pantalla externa",
  "settings.external.desc": "Con una TV o un monitor conectado, el directo llena esa pantalla y tu teléfono mantiene el chat y los controles. Hecho para iOS 27. Puede que no funcione en versiones anteriores.",
  "external.hint": "Abre un directo en tu teléfono",
- "external.cover": "Reproduciendo en la otra pantalla"
+ "external.cover": "Reproduciendo en la otra pantalla",
+ "settings.otheraudio.title": "Reproducir con otro audio",
+ "settings.otheraudio.desc": "La música y los pódcast de otras apps siguen sonando mientras ves Twitch. Los controles de la pantalla de bloqueo pasan a ser de esa app, no de Twitch."
 }
