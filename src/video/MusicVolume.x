@@ -2,102 +2,92 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 #import "SettingsKeys.h"
+#import "TWABStrings.h"
 
-// ─── Stream volume ───────────────────────────────────────────────────────────
-// Part of Play With Other Audio, to set Twitch against the music. Hold the player's mute button for a slider that turns Twitch down and nothing
-// else. It sets the video player's own volume, not the phone's. Keep the finger
-// down and slide, or let go and use the slider. A tap still mutes.
+// ─── Music volume ────────────────────────────────────────────────────────────
+// Part of Play With Other Audio. Hold the player's mute button for a slider that
+// turns the other app down and leaves Twitch alone. Keep the finger down and
+// slide, or let go and use the slider. A tap still mutes. OtherAudio.x does the
+// turning down.
 
 extern NSUserDefaults *tweakDefaults;
+extern void twab_musicVolumeMoved(void);  // OtherAudio.x
 
 #define VLOG(fmt, ...) os_log(OS_LOG_DEFAULT, "[TWAB-Volume] " fmt, ##__VA_ARGS__)
 
-@interface IVSPlayer : NSObject
-@property (nonatomic) float volume;
-@property (nonatomic) BOOL muted;
-@end
-
-static const float kLowest = 0.05;  // silence is what the mute button is for
-
 static BOOL twab_volumeOn(void) { return [tweakDefaults boolForKey:TWABKeyPlayWithOtherAudio]; }
 
-// Where the slider is, 0.05-1.
+// Where the slider is: 1 = the music as it is.
 static float twab_level(void) {
-    NSNumber *n = [tweakDefaults objectForKey:TWABKeyVolumeLevel];
-    return [n isKindOfClass:NSNumber.class] ? MIN(1, MAX(kLowest, n.floatValue)) : 1;
+    NSNumber *n = [tweakDefaults objectForKey:TWABKeyMusicVolume];
+    return [n isKindOfClass:NSNumber.class] ? MIN(1, MAX(0, n.floatValue)) : 1;
 }
 
-// Squared: to the ear that's closer to even steps.
-static float twab_gain(void) { return twab_volumeOn() ? twab_level() * twab_level() : 1; }
+BOOL twab_musicLowered(void) { return twab_volumeOn() && twab_level() < 1; }
 
-// ─── The player ──────────────────────────────────────────────────────────────
-// Twitch sets volumes of its own (ads next to the stream, for one). Ours is a
-// share of that, and Twitch reads back what it asked for.
-
-static char kAsked;
-static __thread int twab_raw;  // > 0: the player's real volume
-
-static NSHashTable<IVSPlayer *> *twab_players(void) {
-    static NSHashTable *t;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
-    return t;
+// 1% at the left end, not silence. Squared: to the ear that's closer to even steps.
+float twab_musicVolume(void) {
+    float v = 0.1f + 0.9f * twab_level();
+    return v * v;
 }
-
-static void twab_applyVolume(IVSPlayer *player) {
-    @synchronized(twab_players()) { [twab_players() addObject:player]; }
-    NSNumber *asked = objc_getAssociatedObject(player, &kAsked);
-    float gain = twab_gain();
-    if (!asked && gain == 1) return;  // never touched
-    twab_raw++;
-    if (!asked) {
-        asked = @(player.volume);
-        objc_setAssociatedObject(player, &kAsked, asked, OBJC_ASSOCIATION_RETAIN);
-    }
-    float want = asked.floatValue * gain;
-    if (fabsf(player.volume - want) > 0.001) {
-        player.volume = want;
-#ifdef TWAB_TEST_SERVER
-        VLOG("player %p: Twitch asked %.2f, set %.3f, now %.3f, muted %d", player, asked.floatValue, want, player.volume, player.muted);
-#endif
-    }
-    twab_raw--;
-}
-
-static void twab_applyToAll(void) {
-    NSArray *all;
-    @synchronized(twab_players()) { all = twab_players().allObjects; }
-    for (IVSPlayer *p in all) twab_applyVolume(p);
-}
-
-%hook IVSPlayer
-- (void)setVolume:(float)volume {
-    if (twab_raw) { %orig; return; }
-#ifdef TWAB_TEST_SERVER
-    VLOG("player %p: Twitch sets %.2f", self, volume);
-#endif
-    objc_setAssociatedObject(self, &kAsked, @(volume), OBJC_ASSOCIATION_RETAIN);
-    %orig(volume * twab_gain());
-    @synchronized(twab_players()) { [twab_players() addObject:(IVSPlayer *)self]; }
-}
-- (float)volume {
-    NSNumber *asked = twab_raw ? nil : objc_getAssociatedObject(self, &kAsked);
-    return asked ? asked.floatValue : %orig;
-}
-- (void)load:(NSURL *)url {
-    %orig;
-    twab_applyVolume((IVSPlayer *)self);
-}
-- (void)play {
-    twab_applyVolume((IVSPlayer *)self);
-    %orig;
-}
-%end
+static int twab_percent(void) { return 1 + (int)lroundf(twab_level() * 99); }
 
 // ─── The slider ──────────────────────────────────────────────────────────────
 
+// Apple's slider moves less than the finger on iOS 27 (80% or so): from the
+// middle, the end was past the edge of the screen.
+@interface TWABMusicSlider : UIControl
+@property (nonatomic) float value;
+@end
+
+@implementation TWABMusicSlider {
+    UIView *_line, *_thumb;
+    CGFloat _grab;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    UIView *(^add)(CGFloat, CGFloat, CGFloat) = ^(CGFloat w, CGFloat h, CGFloat white) {
+        UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+        v.backgroundColor = [UIColor colorWithWhite:1 alpha:white];
+        v.layer.cornerRadius = MIN(w, h) / 2;
+        v.userInteractionEnabled = NO;
+        [self addSubview:v];
+        return v;
+    };
+    _line = add(frame.size.width, 4, 0.3);
+    _thumb = add(28, 28, 1);
+    _line.center = CGPointMake(frame.size.width / 2, frame.size.height / 2);
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitAdjustable;
+    return self;
+}
+- (CGFloat)way { return self.bounds.size.width - 28; }
+- (CGFloat)xFor:(float)value { return 14 + value * self.way; }
+- (void)setValue:(float)value {
+    _value = MIN(1, MAX(0, value));
+    _thumb.center = CGPointMake([self xFor:_value], self.bounds.size.height / 2);
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGFloat off = [touch locationInView:self].x - _thumb.center.x;
+    _grab = fabs(off) < 30 ? off : 0;  // further away: the thumb comes to the finger
+    return [self continueTrackingWithTouch:touch withEvent:event];
+}
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    float before = _value;
+    self.value = ([touch locationInView:self].x - _grab - 14) / self.way;
+    if (_value != before) [self sendActionsForControlEvents:UIControlEventValueChanged];
+    return YES;
+}
+- (void)step:(float)by {
+    self.value = _value + by;
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+- (void)accessibilityIncrement { [self step:0.1]; }
+- (void)accessibilityDecrement { [self step:-0.1]; }
+@end
+
 @interface TWABVolumeBar : UIView
-@property (nonatomic) UISlider *slider;
+@property (nonatomic) TWABMusicSlider *slider;
 @property (nonatomic) UILabel *percent;
 @property (nonatomic) CGSize windowSize;
 @end
@@ -105,56 +95,68 @@ static void twab_applyToAll(void) {
 static __weak TWABVolumeBar *twab_bar;
 
 @implementation TWABVolumeBar
+- (UILabel *)label:(NSString *)text frame:(CGRect)frame {
+    UILabel *l = [[UILabel alloc] initWithFrame:frame];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    l.textColor = UIColor.whiteColor;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.adjustsFontSizeToFitWidth = YES;
+    l.minimumScaleFactor = 0.7;
+    [self addSubview:l];
+    return l;
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
     self.layer.cornerRadius = frame.size.height / 2;
     self.accessibilityIdentifier = @"twab-volume-bar";
     CGFloat h = frame.size.height, w = frame.size.width;
-
-    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"speaker.wave.2.fill"]];
-    icon.tintColor = UIColor.whiteColor;
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.frame = CGRectMake(14, (h - 18) / 2, 22, 18);
-    [self addSubview:icon];
-
-    _percent = [[UILabel alloc] initWithFrame:CGRectMake(w - 56, 0, 44, h)];
-    _percent.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
-    _percent.textColor = UIColor.whiteColor;
-    _percent.textAlignment = NSTextAlignmentRight;
+    [self label:LOC(@"musicvolume.label", @"Music") frame:CGRectMake(12, 0, 44, h)];
+    _percent = [self label:@"" frame:CGRectMake(w - 56, 0, 44, h)];
     _percent.accessibilityIdentifier = @"twab-volume-percent";
-    [self addSubview:_percent];
 
-    _slider = [[UISlider alloc] initWithFrame:CGRectMake(44, 0, w - 104, h)];
-    _slider.minimumValue = kLowest;
-    _slider.maximumValue = 1;
-    _slider.minimumTrackTintColor = [UIColor colorWithRed:0.57 green:0.28 blue:1 alpha:1];
+    _slider = [[TWABMusicSlider alloc] initWithFrame:CGRectMake(60, 0, w - 120, h)];
+    _slider.value = twab_level();
     _slider.accessibilityIdentifier = @"twab-volume-slider";
     [_slider addTarget:self action:@selector(touched) forControlEvents:UIControlEventTouchDown];
     [_slider addTarget:self action:@selector(moved) forControlEvents:UIControlEventValueChanged];
     [_slider addTarget:self action:@selector(letGo) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [self addSubview:_slider];
-    [self show:twab_level()];
+    _slider.accessibilityLabel = LOC(@"musicvolume.label", @"Music");
+    [self showPercent];
     return self;
 }
-- (void)show:(float)level {
-    self.slider.value = level;
-    self.percent.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(level * 100)];
+- (void)showPercent {
+    self.percent.text = [NSString stringWithFormat:@"%d%%", twab_percent()];
 }
 - (void)setLevel:(float)level {
-    level = MIN(1, MAX(kLowest, level));
-    [self show:level];
-    [tweakDefaults setFloat:level forKey:TWABKeyVolumeLevel];
-    twab_applyToAll();
+    level = MIN(1, MAX(0, level));
+    if (level > 0.98) level = 1;
+    if (!self.slider.tracking) self.slider.value = level;
+    if (level == twab_level()) return;
+    [tweakDefaults setFloat:level forKey:TWABKeyMusicVolume];
+    [self showPercent];
+    // Takes iOS a tenth of a second each time; the finger shouldn't wait for it.
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("twab.musicvolume", DISPATCH_QUEUE_SERIAL); });
+    static _Atomic BOOL waiting;
+    if (waiting) return;
+    waiting = YES;
+    dispatch_async(queue, ^{
+        waiting = NO;
+        twab_musicVolumeMoved();
+    });
 }
 - (void)touched { [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(close) object:nil]; }
 - (void)moved {
     [self setLevel:self.slider.value];
-    // iOS lets the slider settle after the finger is gone.
     if (!self.slider.tracking) [self closeSoon];
 }
 - (void)letGo {
-    VLOG("volume set to %d%%", (int)lroundf(twab_level() * 100));
+    self.slider.value = twab_level();
+    VLOG("music set to %d%%", twab_percent());
     [self closeSoon];
 }
 - (void)closeSoon {
@@ -176,7 +178,7 @@ static __weak TWABVolumeBar *twab_bar;
 static void twab_openBar(UIWindow *window, UIView *button) {
     [twab_bar close];
     CGRect b = [button convertRect:button.bounds toView:window], all = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
-    CGFloat w = MIN(260, all.size.width - 16), h = 44;
+    CGFloat w = MIN(300, all.size.width - 16), h = 44;
     CGFloat x = MIN(MAX(CGRectGetMidX(b) - w / 2, CGRectGetMinX(all) + 8), CGRectGetMaxX(all) - w - 8);
     CGFloat y = CGRectGetMinY(b) - h - 8;
     if (y < CGRectGetMinY(all) + 4) y = CGRectGetMaxY(b) + 8;
@@ -188,7 +190,7 @@ static void twab_openBar(UIWindow *window, UIView *button) {
     twab_bar = bar;
     [UIView animateWithDuration:0.15 animations:^{ bar.alpha = 1; }];
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-    VLOG("slider opened at %d%%", (int)lroundf(twab_level() * 100));
+    VLOG("slider opened at %d%%", twab_percent());
 }
 
 // ─── Holding the mute button ─────────────────────────────────────────────────
@@ -272,8 +274,8 @@ static UIView *twab_muteButton(UITouch *touch) {
             // As far as the slider itself, or less if the edge of the screen is
             // closer (the button can be in either corner).
             BOOL up = moved > 0;
-            CGFloat room = (up ? window.bounds.size.width - _startX : _startX) - 18, left = up ? 1 - _startLevel : _startLevel - kLowest;
-            CGFloat full = left > 0.01 ? MIN(156, MAX(70, room / left)) : 156;
+            CGFloat room = (up ? window.bounds.size.width - _startX : _startX) - 18, left = up ? 1 - _startLevel : _startLevel;
+            CGFloat full = left > 0.01 ? MIN(152, MAX(70, room / left)) : 152;
             [twab_bar setLevel:_startLevel + (moved - copysign(6, moved)) / full];
         }
     } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
@@ -282,13 +284,7 @@ static UIView *twab_muteButton(UITouch *touch) {
 }
 @end
 
-// The setting changed (TWABSettingsVC.m).
-void twab_streamVolumeChanged(void) {
-    twab_applyToAll();
-}
-
 %ctor {
-    %init;
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         if ([n.object isKindOfClass:UIWindow.class]) [TWABVolumeHold.shared watch:n.object];
     }];
