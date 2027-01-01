@@ -212,7 +212,7 @@
  "settings.whitelist.one": "1 canal",
  "settings.whitelist.title": "Omitir el proxy en canales",
  "settings.external.title": "Reproducir en pantalla externa",
- "settings.external.desc": "Con una TV o un monitor conectado, el directo llena esa pantalla y tu teléfono mantiene el chat y los controles.",
+ "settings.external.desc": "Con una TV o un monitor conectado, el directo llena esa pantalla y tu teléfono mantiene el chat y los controles. Hecho para iOS 27. Puede que no funcione en versiones anteriores.",
  "external.hint": "Abre un directo en tu teléfono",
  "external.cover": "Reproduciendo en la otra pantalla"
 }

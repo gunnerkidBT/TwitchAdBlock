@@ -859,7 +859,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
             if (indexPath.row == 7)
                 return [self switchCellWithTitle:LOC(@"settings.external.title", @"Play on External Display")
                                         subtitle:LOC(@"settings.external.desc",
-                                                     @"With a TV or monitor connected, the stream fills that screen and your phone keeps chat and the controls.")
+                                                     @"With a TV or monitor connected, the stream fills that screen and your phone keeps chat and the controls. Made for iOS 27. It may not work on older versions.")
                                              on:[tweakDefaults boolForKey:TWABKeyExternalDisplay]
                                          action:@selector(externalDisplaySwitchChanged:)
                                      identifier:@"ExternalDisplaySwitch"];

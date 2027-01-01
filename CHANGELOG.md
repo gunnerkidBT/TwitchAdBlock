@@ -12,7 +12,8 @@ settings → Playback, off by default). Connect a screen with a cable, and the
 stream or past broadcast fills it while your phone keeps chat and the controls.
 You can browse Twitch, switch streams or turn your phone without changing what's
 on the big screen. If you open another app, iOS goes back to showing a copy of
-your phone there, and the video continues in a floating window.
+your phone there, and the video continues in a floating window. Made for iOS 27;
+it may not work on older versions.
 
 **Read chat where you're banned.** New setting: Show Chat When Banned
 (TwitchMods settings → Chat → Messages, off by default). Channels that banned
