@@ -2282,9 +2282,6 @@ static void twab_collapseChannelBar(UIView *changed) {
     twab_findTestID(layout, button, 20).hidden = !panelOpen || twab_shouldHideTestID(button);
   }
 
-  // Shared chat: with the panel closed, Twitch floats a "Live and Sharing Chat
-  // With" pill at the top of the bar's space. Chat and banners only move up as
-  // far as its bottom edge, or the pinned card slid under it (issue #29).
   // Shared chat: with the panel closed, Twitch floats its collaboration view
   // (testID collaboration-metadata) at the top of the bar's space: the "Live
   // and Sharing Chat With" pill, or for a while a "Stream Together Session
@@ -2406,8 +2403,14 @@ static void twab_collapseChannelBar(UIView *changed) {
   while (stage.superview && stage.superview != layout) stage = stage.superview;
   UIView *video = twab_findTestID(layout, @"theatre-video-zoom", 8);
   NSNumber *cutoff = nil;
-  if (!panelOpen && video && [video isDescendantOfView:stage])
-    cutoff = @(CGRectGetMaxY([video convertRect:video.bounds toView:stage]));
+  if (!panelOpen && video && [video isDescendantOfView:stage]) {
+    CGFloat bottom = CGRectGetMaxY([video convertRect:video.bounds toView:stage]);
+    // The shared chat pill floats below the video and opens the list of
+    // streamers; chat starts under it (issue #48).
+    if (twab_isShown(collab) && [collab isDescendantOfView:stage])
+      bottom = MAX(bottom, CGRectGetMaxY([collab convertRect:collab.bounds toView:stage]));
+    cutoff = @(bottom);
+  }
   objc_setAssociatedObject(stage, &twab_touchCutoffKey, cutoff, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
   // React Native drops touches outside a parent unless its own layout says a child

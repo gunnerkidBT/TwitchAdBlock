@@ -27,6 +27,9 @@ best quality, so those play too.
 **Easier to minimize past broadcasts.** The minimize button in the corner is very
 small. Taps right next to it now count too.
 
+**Shared chat banner works again.** With Hide Channel Bar on, tapping "Live and
+Sharing Chat With" did nothing. It opens the list of streamers again.
+
 **One name: TwitchMods.** The downloads and the jailbreak package used to be
 called TwitchAdBlock. They now match the name in the app. It's the same mod, it
 updates as usual, and your settings stay.
