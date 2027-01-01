@@ -216,5 +216,5 @@
  "external.hint": "請在手機上開啟實況",
  "external.cover": "正在另一個螢幕上播放",
  "settings.otheraudio.title": "與其他音訊一起播放",
- "settings.otheraudio.desc": "觀看時，其他 App 的音樂和 Podcast 會繼續播放。此時鎖定畫面的控制按鈕屬於該 App，而不是 Twitch。"
+ "settings.otheraudio.desc": "觀看時，其他 App 的音樂和 Podcast 會繼續播放。長按播放器的靜音按鈕，即可只調整直播的音量。此時鎖定畫面的控制按鈕屬於其他 App，而不是 Twitch。"
 }

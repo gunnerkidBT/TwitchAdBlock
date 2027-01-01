@@ -124,8 +124,11 @@ extern NSString *const TWABKeyStreamRewind;
 // BOOL - Play on External Display: the stream fills a connected screen, the
 // phone keeps chat and the controls. Default NO.
 extern NSString *const TWABKeyExternalDisplay;
-// BOOL - Play With Other Audio: music from other apps keeps playing. Default NO.
+// BOOL - Play With Other Audio: music from other apps keeps playing, and holding
+// the mute button gives a volume of Twitch's own. Default NO.
 extern NSString *const TWABKeyPlayWithOtherAudio;
+// float - where that volume is, 0.05-1 (absent = 1).
+extern NSString *const TWABKeyVolumeLevel;
 // NSInteger - Default Quality: 0 = Twitch Default, TWABQualitySource = highest,
 // otherwise the number of lines (1080, 720, ...).
 extern NSString *const TWABKeyDefaultQuality;

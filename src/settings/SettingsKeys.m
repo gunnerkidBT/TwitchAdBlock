@@ -51,6 +51,7 @@ NSString *const TWABKeyBlockTracking             = @"TWBlockTracking";
 NSString *const TWABKeyStreamRewind              = @"TWStreamRewind";
 NSString *const TWABKeyExternalDisplay           = @"TWExternalDisplay";
 NSString *const TWABKeyPlayWithOtherAudio        = @"TWPlayWithOtherAudio";
+NSString *const TWABKeyVolumeLevel               = @"TWVolumeLevel";
 NSString *const TWABKeyDefaultQuality            = @"TWDefaultQuality";
 NSString *const TWABKeyDefaultQualityCellular    = @"TWDefaultQualityCellular";
 NSString *const TWABKeyFixAgeGate                = @"TWFixAgeGate";

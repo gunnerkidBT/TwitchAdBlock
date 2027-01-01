@@ -17,7 +17,8 @@ it may not work on older versions.
 
 **Keep your music playing.** New setting: Play With Other Audio (TwitchMods
 settings → Playback, off by default). Spotify, Apple Music and podcasts keep
-playing while you watch. The lock screen controls then belong to the music app,
+playing while you watch. Hold the player's mute button for a slider that turns
+only the stream up or down. The lock screen controls then belong to the music app,
 and the phone's silent switch doesn't mute stream previews while it's on.
 
 **Read chat where you're banned.** New setting: Show Chat When Banned

@@ -216,5 +216,5 @@
  "external.hint": "Abre un directo en tu teléfono",
  "external.cover": "Reproduciendo en la otra pantalla",
  "settings.otheraudio.title": "Reproducir con otro audio",
- "settings.otheraudio.desc": "La música y los pódcast de otras apps siguen sonando mientras ves Twitch. Los controles de la pantalla de bloqueo pasan a ser de esa app, no de Twitch."
+ "settings.otheraudio.desc": "La música y los pódcast de otras apps siguen sonando mientras ves Twitch. Mantén pulsado el botón de silenciar del reproductor para subir o bajar solo el directo. Los controles de la pantalla de bloqueo pasan a ser de la otra app, no de Twitch."
 }

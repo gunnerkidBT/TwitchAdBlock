@@ -216,5 +216,5 @@
  "external.hint": "휴대폰에서 방송을 열어 주세요",
  "external.cover": "다른 화면에서 재생 중",
  "settings.otheraudio.title": "다른 오디오와 함께 재생",
- "settings.otheraudio.desc": "시청하는 동안 다른 앱의 음악과 팟캐스트가 계속 재생됩니다. 이때 잠금 화면 조작 버튼은 Twitch가 아니라 그 앱의 것이 됩니다."
+ "settings.otheraudio.desc": "시청하는 동안 다른 앱의 음악과 팟캐스트가 계속 재생됩니다. 플레이어의 음소거 버튼을 길게 누르면 방송 소리만 키우거나 줄일 수 있습니다. 이때 잠금 화면 조작 버튼은 Twitch가 아니라 다른 앱의 것이 됩니다."
 }

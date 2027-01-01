@@ -866,7 +866,7 @@ static NSString *twab_categoryDesc(NSInteger row) {
             if (indexPath.row == 8)
                 return [self switchCellWithTitle:LOC(@"settings.otheraudio.title", @"Play With Other Audio")
                                         subtitle:LOC(@"settings.otheraudio.desc",
-                                                     @"Music and podcasts from other apps keep playing while you watch. The lock screen controls then belong to that app, not Twitch.")
+                                                     @"Music and podcasts from other apps keep playing while you watch. Hold the player's mute button to turn only the stream up or down. The lock screen controls then belong to the other app, not Twitch.")
                                              on:[tweakDefaults boolForKey:TWABKeyPlayWithOtherAudio]
                                          action:@selector(playWithOtherAudioSwitchChanged:)
                                      identifier:@"PlayWithOtherAudioSwitch"];
@@ -2201,6 +2201,8 @@ static NSString *twab_storageTitle(NSInteger mb) {
     [tweakDefaults setBool:sw.on forKey:TWABKeyPlayWithOtherAudio];
     extern void twab_playWithOtherAudioChanged(void);  // OtherAudio.x
     twab_playWithOtherAudioChanged();
+    extern void twab_streamVolumeChanged(void);  // VolumeSlider.x
+    twab_streamVolumeChanged();
 }
 
 - (void)externalDisplaySwitchChanged:(UISwitch *)sw {
@@ -2552,6 +2554,7 @@ static NSArray<NSString *> *twab_exportKeys(void) {
               TWABKeyPreferredProxy,
               TWABKeyBlockTracking,
               TWABKeyStreamRewind, TWABKeyExternalDisplay, TWABKeyPlayWithOtherAudio,
+              TWABKeyVolumeLevel,
               TWABKeyDefaultQuality, TWABKeyDefaultQualityCellular, TWABKeyFixAgeGate,
               TWABKeySubOnlyVODs, TWABKeyUnmuteVODs, TWABKeyRecoverVODs ];
 }
