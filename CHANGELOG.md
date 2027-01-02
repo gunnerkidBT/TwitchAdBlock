@@ -5,7 +5,7 @@ actually *does for you*, in normal words. Newest changes are at the top.
 
 ---
 
-## Next version
+## v0.1.42 — January 2, 2027
 
 **Watch on a TV or monitor.** New setting: Play on External Display (TwitchMods
 settings → Playback, off by default). Connect a screen with a cable, and the
@@ -17,10 +17,10 @@ it may not work on older versions.
 
 **Keep your music playing.** New setting: Play With Other Audio (TwitchMods
 settings → Playback, off by default). Spotify, Apple Music and podcasts keep
-playing while you watch. Hold the player's mute button for a Music
-slider that turns the music down and leaves the stream as it is. The lock screen
-controls then belong to the music app,
-and the phone's silent switch doesn't mute stream previews while it's on.
+playing while you watch. Hold the player's mute button for a Music slider that
+turns the music down and leaves the stream as it is. While the setting is on, the
+lock screen controls belong to the music app, and the phone's silent switch
+doesn't mute stream previews.
 
 **Read chat where you're banned.** New setting: Show Chat When Banned
 (TwitchMods settings → Chat → Messages, off by default). Channels that banned
